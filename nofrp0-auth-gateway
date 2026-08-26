@@ -193,7 +193,7 @@ void main(){{
   gl.useProgram(program); const position=gl.getAttribLocation(program,'a'); gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position,2,gl.FLOAT,false,0,0);
   const res=gl.getUniformLocation(program,'u_res'), phase=gl.getUniformLocation(program,'u_phase'); let width=0,height=0,raf=0,start=performance.now();
   function resize() {{ const dpr=Math.min(window.devicePixelRatio||1,2); width=Math.max(1,Math.floor(innerWidth*dpr)); height=Math.max(1,Math.floor(innerHeight*dpr)); if(canvas.width!==width||canvas.height!==height){{canvas.width=width;canvas.height=height;gl.viewport(0,0,width,height);}} }}
-  function frame(now) {{ resize(); const seconds=reduced?0:(now-start)/1000; gl.uniform2f(res,width,height); gl.uniform1f(phase,seconds*0.40); gl.drawArrays(gl.TRIANGLE_STRIP,0,4); if(!reduced) raf=requestAnimationFrame(frame); }}
+  function frame(now) {{ resize(); const seconds=reduced?0:(now-start)/1000; gl.uniform2f(res,width,height); gl.uniform1f(phase,seconds*0.60); gl.drawArrays(gl.TRIANGLE_STRIP,0,4); if(!reduced) raf=requestAnimationFrame(frame); }}
   addEventListener('resize',resize,{{passive:true}}); resize(); frame(performance.now());
 }})();
 </script></html>""".encode()
