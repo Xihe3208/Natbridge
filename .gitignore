@@ -1,0 +1,21 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+
+# Runtime and temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+*.pid
+
+# Local secrets and credentials
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*secret*
+*token*
+*session*
+

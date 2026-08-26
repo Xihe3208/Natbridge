@@ -1,0 +1,191 @@
+#!/usr/bin/python3
+"""Password gate for the public NoFRP0 HTTP entry point.
+
+Only authenticated requests are proxied to the private HTTP service.  The
+password is the current UTC+8 HHMM value interpreted as a number plus five,
+left-padded to four characters (for example 12:00 -> 1205).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.client
+import os
+import secrets
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LISTEN_ADDRESS = "8.138.210.123"
+LISTEN_PORT = 20000
+UPSTREAM_HOST = "192.168.1.100"
+UPSTREAM_PORT = 80
+COOKIE_NAME = "NoFRP0Access"
+COOKIE_LIFETIME = 300
+MAX_ATTEMPTS = 5
+ATTEMPT_WINDOW = 300
+SECRET_PATH = "/var/lib/nofrp0-auth-gateway/secret"
+
+
+def load_secret() -> bytes:
+    try:
+        with open(SECRET_PATH, "rb") as secret_file:
+            secret = secret_file.read().strip()
+        if secret:
+            return secret
+    except FileNotFoundError:
+        pass
+
+    secret = secrets.token_bytes(32)
+    file_descriptor = os.open(SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(file_descriptor, "wb") as secret_file:
+        secret_file.write(secret)
+    return secret
+
+
+SECRET = load_secret()
+ATTEMPTS: dict[str, list[float]] = {}
+ATTEMPTS_LOCK = threading.Lock()
+
+
+def expected_password() -> str:
+    now = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8)))
+    return f"{int(now.strftime('%H%M')) + 5:04d}"
+
+
+def sign(expires_at: int, client_ip: str) -> str:
+    value = f"{expires_at}:{client_ip}".encode()
+    return hmac.new(SECRET, value, hashlib.sha256).hexdigest()
+
+
+def is_authenticated(cookie_header: str | None, client_ip: str) -> bool:
+    if not cookie_header:
+        return False
+    cookies = SimpleCookie()
+    try:
+        cookies.load(cookie_header)
+        raw_value = cookies[COOKIE_NAME].value
+        expires_at_text, signature = raw_value.split(".", 1)
+        expires_at = int(expires_at_text)
+    except (KeyError, ValueError):
+        return False
+    return expires_at >= int(time.time()) and hmac.compare_digest(signature, sign(expires_at, client_ip))
+
+
+def may_attempt(client_ip: str) -> bool:
+    now = time.time()
+    with ATTEMPTS_LOCK:
+        attempts = [attempt for attempt in ATTEMPTS.get(client_ip, []) if now - attempt < ATTEMPT_WINDOW]
+        if len(attempts) >= MAX_ATTEMPTS:
+            ATTEMPTS[client_ip] = attempts
+            return False
+        attempts.append(now)
+        ATTEMPTS[client_ip] = attempts
+        return True
+
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "NoFRP0AuthGateway/1.0"
+
+    def log_message(self, format_string: str, *args: object) -> None:
+        print(f"{self.client_address[0]} - {format_string % args}", flush=True)
+
+    def do_GET(self) -> None:
+        self.handle_request()
+
+    def do_HEAD(self) -> None:
+        self.handle_request()
+
+    def do_POST(self) -> None:
+        if self.path == "/__nofrp0_auth/login":
+            self.login()
+        else:
+            self.handle_request()
+
+    def do_PUT(self) -> None:
+        self.handle_request()
+
+    def do_DELETE(self) -> None:
+        self.handle_request()
+
+    def do_PATCH(self) -> None:
+        self.handle_request()
+
+    def login(self) -> None:
+        client_ip = self.client_address[0]
+        content_length = int(self.headers.get("Content-Length", "0"))
+        if content_length > 1024:
+            self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        form = self.rfile.read(content_length).decode("utf-8", "replace")
+        password = next((part[9:] for part in form.split("&") if part.startswith("password=")), "")
+        if not may_attempt(client_ip):
+            self.send_error(HTTPStatus.TOO_MANY_REQUESTS, "Too many password attempts; try again later")
+            return
+        if not hmac.compare_digest(password, expected_password()):
+            self.show_login("访问密码错误或已过期")
+            return
+
+        expires_at = int(time.time()) + COOKIE_LIFETIME
+        cookie_value = f"{expires_at}.{sign(expires_at, client_ip)}"
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Set-Cookie", f"{COOKIE_NAME}={cookie_value}; Max-Age={COOKIE_LIFETIME}; Path=/; HttpOnly; SameSite=Lax")
+        self.send_header("Location", "/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def show_login(self, error: str = "") -> None:
+        message = f"<p class=error>{error}</p>" if error else ""
+        body = f"""<!doctype html><html lang=zh-CN><meta charset=utf-8><title>访问验证</title>
+<style>
+html,body{{height:100%;margin:0}}body{{font-family:sans-serif;display:grid;place-items:center;padding:24px;box-sizing:border-box}}
+.card{{width:min(100%,420px)}}.card h2{{text-align:center}}input,button{{box-sizing:border-box;font-size:16px;padding:10px;width:100%;margin:8px 0}}.error{{color:#b00020}}
+</style><main class=card><h2>访问验证</h2>{message}
+<form method=post action=/__nofrp0_auth/login><input name=password inputmode=numeric pattern="[0-9]{{4}}" maxlength=4 required autofocus placeholder="四位密码"><button type=submit>验证并访问</button></form></main></html>""".encode()
+        self.send_response(HTTPStatus.UNAUTHORIZED)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_request(self) -> None:
+        if not is_authenticated(self.headers.get("Cookie"), self.client_address[0]):
+            self.show_login()
+            return
+        self.proxy()
+
+    def proxy(self) -> None:
+        content_length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(content_length) if content_length else None
+        blocked = {"connection", "host", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"}
+        headers = {key: value for key, value in self.headers.items() if key.lower() not in blocked}
+        headers["Host"] = f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"
+        headers["X-Forwarded-For"] = self.client_address[0]
+        headers["X-Forwarded-Proto"] = "http"
+        try:
+            connection = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=15)
+            connection.request(self.command, self.path, body=body, headers=headers)
+            response = connection.getresponse()
+            response_body = response.read()
+        except OSError:
+            self.send_error(HTTPStatus.BAD_GATEWAY, "Private service is unavailable")
+            return
+
+        self.send_response(response.status, response.reason)
+        for key, value in response.getheaders():
+            if key.lower() not in blocked | {"content-length"}:
+                self.send_header(key, value)
+        self.send_header("Content-Length", str(len(response_body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(response_body)
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer((LISTEN_ADDRESS, LISTEN_PORT), GatewayHandler).serve_forever()
