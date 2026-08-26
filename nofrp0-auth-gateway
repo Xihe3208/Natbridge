@@ -166,7 +166,7 @@ float fbm(vec2 p){{ float v=0.0,a=0.5; mat2 r=mat2(0.8,0.6,-0.6,0.8); for(int i=
 vec2 loopOff(){{ return vec2(cos(u_phase),sin(u_phase))*0.40; }}
 void main(){{
   vec2 uv=gl_FragCoord.xy/u_res; uv.y=1.0-uv.y; float ar=u_res.x/u_res.y;
-  float cells=clamp(floor(u_res.y/14.625),43.0,123.0);
+  float cells=clamp(floor(u_res.y/20.475),31.0,88.0);
   vec2 grid=vec2(uv.x*ar,uv.y)*cells; vec2 cell=fract(grid)-0.5;
   vec2 p=(uv-0.5)*vec2(ar,1.0)*2.6;
   vec2 q=vec2(fbm(p+loopOff()),fbm(p+vec2(5.2,1.3)-loopOff()));
