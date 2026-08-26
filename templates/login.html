@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN" style="background:#000">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>访问验证</title>
+  <link rel="stylesheet" href="/__nofrp0_auth/static/login.css">
+</head>
+<body>
+  <canvas id="dot-background" aria-hidden="true"></canvas>
+  <main id="login-card" class="__CARD_CLASS__">
+    <h2>访问验证</h2>
+    __ERROR_MESSAGE__
+    <form id="login-form" method="post" action="/__nofrp0_auth/login">
+      <input name="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autofocus placeholder="四位密码">
+      <button type="submit">验证并访问</button>
+    </form>
+  </main>
+  <script src="/__nofrp0_auth/static/login.js"></script>
+</body>
+</html>
