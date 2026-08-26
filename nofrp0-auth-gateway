@@ -166,7 +166,7 @@ float fbm(vec2 p){{ float v=0.0,a=0.5; mat2 r=mat2(0.8,0.6,-0.6,0.8); for(int i=
 vec2 loopOff(){{ return vec2(cos(u_phase),sin(u_phase))*0.40; }}
 void main(){{
   vec2 uv=gl_FragCoord.xy/u_res; uv.y=1.0-uv.y; float ar=u_res.x/u_res.y;
-  float cells=clamp(floor(u_res.y/11.25),56.0,160.0);
+  float cells=clamp(floor(u_res.y/22.5),28.0,80.0);
   vec2 grid=vec2(uv.x*ar,uv.y)*cells; vec2 cell=fract(grid)-0.5;
   vec2 p=(uv-0.5)*vec2(ar,1.0)*2.6;
   vec2 q=vec2(fbm(p+loopOff()),fbm(p+vec2(5.2,1.3)-loopOff()));
@@ -193,7 +193,7 @@ void main(){{
   gl.useProgram(program); const position=gl.getAttribLocation(program,'a'); gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position,2,gl.FLOAT,false,0,0);
   const res=gl.getUniformLocation(program,'u_res'), phase=gl.getUniformLocation(program,'u_phase'); let width=0,height=0,raf=0,start=performance.now();
   function resize() {{ const dpr=Math.min(window.devicePixelRatio||1,2); width=Math.max(1,Math.floor(innerWidth*dpr)); height=Math.max(1,Math.floor(innerHeight*dpr)); if(canvas.width!==width||canvas.height!==height){{canvas.width=width;canvas.height=height;gl.viewport(0,0,width,height);}} }}
-  function frame(now) {{ resize(); const seconds=reduced?0:(now-start)/1000; gl.uniform2f(res,width,height); gl.uniform1f(phase,seconds*0.90); gl.drawArrays(gl.TRIANGLE_STRIP,0,4); if(!reduced) raf=requestAnimationFrame(frame); }}
+  function frame(now) {{ resize(); const seconds=reduced?0:(now-start)/1000; gl.uniform2f(res,width,height); gl.uniform1f(phase,seconds*1.80); gl.drawArrays(gl.TRIANGLE_STRIP,0,4); if(!reduced) raf=requestAnimationFrame(frame); }}
   addEventListener('resize',resize,{{passive:true}}); resize(); frame(performance.now());
 }})();
 </script></html>""".encode()
