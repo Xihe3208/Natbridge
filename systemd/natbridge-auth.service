@@ -15,7 +15,7 @@ ProtectHome=true
 ProtectSystem=full
 StateDirectory=natbridge
 StateDirectoryMode=0700
-RuntimeDirectory=natbridge
+RuntimeDirectory=natbridge-auth
 RuntimeDirectoryMode=0700
 
 [Install]

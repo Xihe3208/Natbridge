@@ -54,7 +54,11 @@ class TransactionTests(unittest.TestCase):
             stack.enter_context(patch("natbridge.transaction.prepare", return_value=prepared))
             stack.enter_context(patch("natbridge.transaction._restart_auth"))
             stack.enter_context(patch("natbridge.transaction.apply_plan"))
-            stack.enter_context(patch("natbridge.transaction.apply_nft"))
+            def apply(path: Path) -> None:
+                self.assertEqual(path, staged)
+                self.assertTrue(path.exists(), "candidate must exist during nft apply")
+
+            stack.enter_context(patch("natbridge.transaction.apply_nft", side_effect=apply))
             stack.enter_context(patch("natbridge.transaction.verify_runtime", return_value=[]))
 
             commit(candidate, config_already_written=False)
@@ -65,6 +69,17 @@ class TransactionTests(unittest.TestCase):
             backups = list(paths["BACKUP_DIR"].glob("rules.conf.*"))
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0].read_text(), OLD)
+            self.assertFalse(staged.exists(), "candidate must be cleaned after commit")
+
+    def test_auth_service_does_not_own_transaction_runtime_directory(self) -> None:
+        unit = Path(__file__).parents[1] / "systemd" / "natbridge-auth.service"
+        directives = {
+            line.split("=", 1)[0]: line.split("=", 1)[1]
+            for line in unit.read_text(encoding="utf-8").splitlines()
+            if "=" in line and not line.startswith(("#", ";"))
+        }
+        self.assertEqual(directives.get("RuntimeDirectory"), "natbridge-auth")
+        self.assertNotEqual(directives.get("RuntimeDirectory"), "natbridge")
 
     def test_apply_failure_restores_last_good(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
