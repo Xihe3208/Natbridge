@@ -95,6 +95,10 @@ nat status
 
 认证密钥位于 `/var/lib/natbridge/auth/secret`，权限必须保持为 `0600`。更换密钥会使现有 Cookie 失效。
 
+`pw:y` 认证通过后的 HTTP Gateway 使用有界流式反向代理：上游响应保持打开，按固定大小分块读取并立即写入客户端，不会把完整响应读入内存。已知 `Content-Length` 的响应保留长度；上游 chunked 或连接关闭分帧的响应会重新使用下游合法的 chunked framing。`Range`、`206 Partial Content`、`Content-Range`、`Accept-Ranges`、缓存和 Cookie 等端到端 header 会被保留，连接级 hop-by-hop header（包括 `Connection` 中动态声明的字段）不会机械转发。
+
+持续响应（例如 SSE）会在收到每个上游块后尽快发送。认证后的合法 WebSocket Upgrade 使用独立的原始 TCP 双向 tunnel，不解析或重新封装 WebSocket frame；认证仍然发生在 Upgrade 之前。
+
 ## nftables 与策略路由
 
 只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。NATBridge 拥有 `table ip natbridge`、自己的 mark 范围、策略规则优先级和路由表范围。
@@ -135,20 +139,20 @@ NATBridge 当前发布目标为 Debian 13 amd64。普通用户优先直接安装
 
 ### 首选：安装 GitHub Release
 
-打开 [v0.1.2 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.2)，下载附件 `natbridge_0.1.2_amd64.deb`，然后在下载目录执行：
+打开 [v0.1.3 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.3)，下载附件 `natbridge_0.1.3_amd64.deb`，然后在下载目录执行：
 
 ```bash
-sha256sum natbridge_0.1.2_amd64.deb
+sha256sum natbridge_0.1.3_amd64.deb
 # 应为：待发布包构建后以 `dist/SHA256SUMS` 为准
-sudo apt install ./natbridge_0.1.2_amd64.deb
+sudo apt install ./natbridge_0.1.3_amd64.deb
 ```
 
 也可以直接下载 Release 附件：
 
 ```bash
-curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.2/natbridge_0.1.2_amd64.deb
-sha256sum natbridge_0.1.2_amd64.deb
-sudo apt install ./natbridge_0.1.2_amd64.deb
+curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.3/natbridge_0.1.3_amd64.deb
+sha256sum natbridge_0.1.3_amd64.deb
+sudo apt install ./natbridge_0.1.3_amd64.deb
 ```
 
 安装后可直接使用：
@@ -179,7 +183,7 @@ sudo apt install --no-install-recommends debhelper-compat dpkg-dev git iproute2 
 sudo git clone git@github.com:Xihe3208/natbridge.git /opt/natbridge
 cd /opt/natbridge
 ./build-deb.sh
-sudo apt install ./dist/natbridge_0.1.2_amd64.deb
+sudo apt install ./dist/natbridge_0.1.3_amd64.deb
 ```
 
 如果仓库已经 clone 到 `/opt/natbridge`，从 `cd /opt/natbridge` 开始即可。构建脚本会校验 `VERSION` 与 Debian changelog 一致，并生成 `dist/SHA256SUMS`。
@@ -187,7 +191,7 @@ sudo apt install ./dist/natbridge_0.1.2_amd64.deb
 后续版本使用对应的包文件升级，例如：
 
 ```bash
-sudo apt install ./dist/natbridge_0.1.2_amd64.deb
+sudo apt install ./dist/natbridge_0.1.3_amd64.deb
 ```
 
 首次安装会创建空的 `/etc/natbridge/rules.conf`、安全默认的 `/etc/natbridge/natbridge.conf`，以及 `/var/lib/natbridge/` 下的认证、生成文件、备份和 rejected 目录。不会预置真实 NAT 规则；认证 secret 在缺失时生成并保持 `0600` 权限。`natbridge-auth.service` 和 `natbridge-reconcile.timer` 默认启用，`natbridge.service` 是按需执行的 oneshot 恢复单元。

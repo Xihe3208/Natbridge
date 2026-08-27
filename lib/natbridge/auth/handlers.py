@@ -5,11 +5,23 @@ from __future__ import annotations
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
+import http.client
+import socket
+import threading
 from urllib.parse import parse_qs
 
 from .auth import Authenticator
 from .config import GatewayConfig
-from .proxy import HOP_BY_HOP_HEADERS, forward_request
+from .proxy import (
+    STREAM_CHUNK_SIZE,
+    UpstreamResponse,
+    header_items_without_hop_by_hop,
+    is_websocket_upgrade,
+    open_upstream,
+    relay_http_body,
+    shutdown_write,
+    socket_reader,
+)
 from .templates import LoginTemplates
 
 
@@ -109,26 +121,215 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
             self._proxy()
 
         def _proxy(self) -> None:
+            self._response_started = False
+            upstream: UpstreamResponse | None = None
             try:
-                content_length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
-                return
-            body = self.rfile.read(content_length) if content_length else None
-            try:
-                status, reason, response_headers, response_body = forward_request(
+                body = self._request_body()
+                upstream = open_upstream(
                     config, self.command, self.path, body, self.headers, self.client_address[0]
                 )
-            except OSError:
-                self.send_error(HTTPStatus.BAD_GATEWAY, "Private service is unavailable")
+                if (
+                    is_websocket_upgrade(self.headers)
+                    and upstream.response.status == HTTPStatus.SWITCHING_PROTOCOLS
+                ):
+                    self._proxy_websocket(upstream)
+                else:
+                    self._proxy_http(upstream)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # The peer cancelled a download or tunnel. There is no useful
+                # response to send and this is a normal streaming lifecycle.
                 return
-            self.send_response(status, reason)
-            for key, value in response_headers:
-                if key.lower() not in HOP_BY_HOP_HEADERS | {"content-length"}:
-                    self.send_header(key, value)
-            self.send_header("Content-Length", str(len(response_body)))
+            except (socket.timeout, TimeoutError) as error:
+                self._proxy_failure(error, timeout=True)
+            except ValueError as error:
+                if not self._response_started:
+                    try:
+                        self.send_error(HTTPStatus.BAD_REQUEST, str(error))
+                    except OSError:
+                        pass
+                return
+            except (OSError, http.client.HTTPException) as error:
+                self._proxy_failure(error, timeout=False)
+            finally:
+                if upstream is not None:
+                    upstream.close()
+
+        def _request_body(self):
+            content_length = self._content_length()
+            transfer_encoding = ",".join(self.headers.get_all("Transfer-Encoding") or []).lower()
+            if content_length is not None and transfer_encoding:
+                raise ValueError("ambiguous request framing")
+            if "chunked" in {part.strip() for part in transfer_encoding.split(",") if part.strip()}:
+                return self._iter_chunked_body()
+            if content_length:
+                return self._iter_fixed_body(content_length)
+            return None
+
+        def _content_length(self) -> int | None:
+            value = self.headers.get("Content-Length")
+            if value is None:
+                return None
+            try:
+                length = int(value)
+            except ValueError as error:
+                raise ValueError("invalid Content-Length") from error
+            if length < 0:
+                raise ValueError("negative Content-Length")
+            return length
+
+        def _iter_fixed_body(self, length: int):
+            remaining = length
+            while remaining:
+                chunk = self.rfile.read(min(STREAM_CHUNK_SIZE, remaining))
+                if not chunk:
+                    raise ConnectionResetError("client closed request before Content-Length was satisfied")
+                remaining -= len(chunk)
+                yield chunk
+
+        def _iter_chunked_body(self):
+            while True:
+                line = self.rfile.readline(STREAM_CHUNK_SIZE + 1)
+                if not line or len(line) > STREAM_CHUNK_SIZE or not line.endswith(b"\r\n"):
+                    raise ValueError("invalid chunked request framing")
+                try:
+                    size = int(line[:-2].split(b";", 1)[0].strip(), 16)
+                except ValueError as error:
+                    raise ValueError("invalid chunk size") from error
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline(STREAM_CHUNK_SIZE + 1)
+                        if not trailer or len(trailer) > STREAM_CHUNK_SIZE:
+                            raise ValueError("invalid chunked request trailer")
+                        if trailer == b"\r\n":
+                            return
+                        if not trailer.endswith(b"\r\n") or b":" not in trailer:
+                            raise ValueError("invalid chunked request trailer")
+                remaining = size
+                while remaining:
+                    chunk = self.rfile.read(min(STREAM_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise ConnectionResetError("client closed chunked request early")
+                    remaining -= len(chunk)
+                    yield chunk
+                if self.rfile.read(2) != b"\r\n":
+                    raise ValueError("invalid chunk terminator")
+
+        def _proxy_http(self, upstream: UpstreamResponse) -> None:
+            response = upstream.response
+            status = response.status
+            response_headers = response.getheaders()
+            no_body = (
+                self.command == "HEAD"
+                or status == HTTPStatus.NO_CONTENT
+                or status == HTTPStatus.NOT_MODIFIED
+                or 100 <= status < 200
+            )
+            original_lengths = [
+                value for key, value in response_headers if key.lower() == "content-length"
+            ]
+            expected_length = response.length if not no_body else None
+            can_stream_body = not no_body
+            use_chunked = can_stream_body and expected_length is None
+            headers = [
+                (key, value)
+                for key, value in header_items_without_hop_by_hop(response_headers)
+                if key.lower() not in {"content-length", "transfer-encoding"}
+            ]
+            if can_stream_body:
+                if expected_length is not None:
+                    headers.append(("Content-Length", str(expected_length)))
+                else:
+                    headers.append(("Transfer-Encoding", "chunked"))
+            elif self.command == "HEAD" or status == HTTPStatus.NOT_MODIFIED:
+                headers.extend(("Content-Length", value) for value in original_lengths)
+
+            self._response_started = True
+            self.send_response(status, response.reason)
+            for key, value in headers:
+                self.send_header(key, value)
             self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(response_body)
+            self.wfile.flush()
+            if can_stream_body:
+                relay_http_body(
+                    response,
+                    self.wfile,
+                    chunked=use_chunked,
+                    expected_length=expected_length,
+                )
+
+        def _proxy_websocket(self, upstream: UpstreamResponse) -> None:
+            response = upstream.response
+            response_headers = header_items_without_hop_by_hop(
+                response.getheaders(), websocket_handshake=True
+            )
+            self._response_started = True
+            self.send_response(response.status, response.reason)
+            for key, value in response_headers:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+
+            upstream_socket = upstream.connection.sock
+            upstream_reader = response.fp
+            if upstream_socket is None or upstream_reader is None:
+                raise OSError("upstream WebSocket socket is unavailable")
+            upstream_socket.settimeout(None)
+            self.connection.settimeout(None)
+            errors: list[Exception] = []
+            fatal = threading.Event()
+
+            def client_to_upstream() -> None:
+                try:
+                    while not fatal.is_set():
+                        data = socket_reader(self.rfile)
+                        if not data:
+                            shutdown_write(upstream_socket)
+                            return
+                        upstream_socket.sendall(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as error:
+                    if not fatal.is_set():
+                        errors.append(error)
+                        fatal.set()
+                        self.connection.close()
+                        upstream_socket.close()
+
+            def upstream_to_client() -> None:
+                try:
+                    while not fatal.is_set():
+                        data = socket_reader(upstream_reader)
+                        if not data:
+                            shutdown_write(self.connection)
+                            return
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as error:
+                    if not fatal.is_set():
+                        errors.append(error)
+                        fatal.set()
+                        self.connection.close()
+                        upstream_socket.close()
+
+            to_upstream = threading.Thread(target=client_to_upstream, daemon=True)
+            to_client = threading.Thread(target=upstream_to_client, daemon=True)
+            to_upstream.start()
+            to_client.start()
+            to_upstream.join()
+            to_client.join()
+
+        def _proxy_failure(self, error: Exception, *, timeout: bool) -> None:
+            if self._response_started:
+                # The downstream framing is incomplete after a mid-stream
+                # failure; do not leave a persistent client connection waiting
+                # for another request behind a truncated response.
+                self.close_connection = True
+                if not isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                    self.log_message("proxy stream ended: %s", error)
+                return
+            status = HTTPStatus.GATEWAY_TIMEOUT if timeout else HTTPStatus.BAD_GATEWAY
+            try:
+                self.send_error(status, "Private service is unavailable")
+            except OSError:
+                pass
 
     return GatewayHandler

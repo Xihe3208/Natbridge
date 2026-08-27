@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
+import socket
+import socketserver
+import threading
+import unittest
+
+from natbridge.auth.config import GatewayConfig
+from natbridge.auth.handlers import create_handler
+from natbridge.auth.proxy import STREAM_CHUNK_SIZE, relay_http_body
+
+
+class QuietHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+
+class AlwaysAuthenticated:
+    def is_authenticated(self, _cookie: str | None, _client_ip: str) -> bool:
+        return True
+
+
+class NoopTemplates:
+    pass
+
+
+class GatewayIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.upstream: ThreadingHTTPServer | None = None
+        self.gateway: QuietHTTPServer | None = None
+        self.threads: list[threading.Thread] = []
+
+    def tearDown(self) -> None:
+        for server in (self.gateway, self.upstream):
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+        for thread in self.threads:
+            thread.join(timeout=3)
+
+    def start_upstream(self, handler: type[BaseHTTPRequestHandler]) -> int:
+        self.upstream = QuietHTTPServer(("127.0.0.1", 0), handler)
+        self.start_server(self.upstream)
+        return self.upstream.server_port
+
+    def start_gateway(self, upstream_port: int) -> int:
+        config = GatewayConfig(
+            cookie_name="NATBridgeAccess",
+            login_path="/auth/login",
+            static_prefix="/auth/static/",
+            server_version="NATBridgeAuthGateway/test",
+            upstream_timeout=5,
+            listen_address="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=upstream_port,
+        )
+        handler = create_handler(config, AlwaysAuthenticated(), NoopTemplates())
+        self.gateway = QuietHTTPServer(("127.0.0.1", 0), handler)
+        self.start_server(self.gateway)
+        return self.gateway.server_port
+
+    def start_server(self, server: ThreadingHTTPServer) -> None:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+    def gateway_request(
+        self,
+        port: int,
+        path: str = "/",
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        connection.request("GET", path, headers=headers or {})
+        return connection, connection.getresponse()
+
+    def test_range_response_is_relayed_with_correct_framing(self) -> None:
+        payload = bytes(range(256)) * 32
+
+        class RangeHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                start, end = (int(item) for item in self.headers["Range"][6:].split("-") if item)
+                selected = payload[start : end + 1]
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(selected)))
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", '"range-test"')
+                self.end_headers()
+                self.wfile.write(selected)
+
+        upstream_port = self.start_upstream(RangeHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        for start, end in ((0, 127), (819, 1023)):
+            with self.subTest(start=start, end=end):
+                connection, response = self.gateway_request(
+                    gateway_port,
+                    "/video",
+                    headers={"Range": f"bytes={start}-{end}"},
+                )
+                self.assertEqual(response.status, HTTPStatus.PARTIAL_CONTENT)
+                self.assertEqual(response.getheader("Content-Range"), f"bytes {start}-{end}/{len(payload)}")
+                self.assertEqual(response.getheader("Accept-Ranges"), "bytes")
+                self.assertEqual(response.read(), payload[start : end + 1])
+                connection.close()
+
+    def test_sse_first_event_arrives_before_upstream_finishes(self) -> None:
+        first = b"data: first\n\n"
+        rest = b"data: second\n\ndata: third\n\n"
+        first_sent = threading.Event()
+        release = threading.Event()
+
+        class SSEHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(first)
+                self.wfile.flush()
+                first_sent.set()
+                release.wait(3)
+                self.wfile.write(rest)
+                self.wfile.flush()
+
+        upstream_port = self.start_upstream(SSEHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        connection, response = self.gateway_request(gateway_port, "/events")
+        self.assertTrue(first_sent.wait(1), "upstream did not reach its first event")
+        connection.sock.settimeout(1)  # type: ignore[union-attr]
+        self.assertEqual(response.read1(len(first)), first)
+        self.assertFalse(release.is_set(), "upstream finished before the first event was received")
+        release.set()
+        self.assertEqual(response.read(), rest)
+        connection.close()
+
+    def test_dynamic_connection_tokens_are_not_forwarded(self) -> None:
+        class HeaderHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Connection", "close, X-Upstream-Only")
+                self.send_header("X-Upstream-Only", "must-not-cross")
+                self.send_header("X-End-To-End", "keep")
+                self.end_headers()
+                self.wfile.write(b"body")
+                self.close_connection = True
+
+        upstream_port = self.start_upstream(HeaderHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        connection, response = self.gateway_request(gateway_port)
+        self.assertEqual(response.getheader("X-End-To-End"), "keep")
+        self.assertIsNone(response.getheader("X-Upstream-Only"))
+        self.assertEqual(response.getheader("Transfer-Encoding"), "chunked")
+        self.assertEqual(response.read(), b"body")
+        connection.close()
+
+    def test_dynamic_request_connection_tokens_are_not_forwarded(self) -> None:
+        test_case = self
+
+        class RequestHeaderHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                test_case.assertIsNone(self.headers.get("X-Upstream-Only"))
+                length = int(self.headers["Content-Length"])
+                test_case.assertEqual(self.rfile.read(length), b"request body")
+                body = b"accepted"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream_port = self.start_upstream(RequestHeaderHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        connection = http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=3)
+        connection.request(
+            "POST",
+            "/submit",
+            body=b"request body",
+            headers={"Connection": "X-Upstream-Only", "X-Upstream-Only": "must-not-cross"},
+        )
+        response = connection.getresponse()
+        self.assertEqual(response.status, HTTPStatus.OK)
+        self.assertEqual(response.read(), b"accepted")
+        connection.close()
+
+    def test_chunked_upstream_is_decoded_and_reframed(self) -> None:
+        class ChunkedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in (b"first", b"second"):
+                    self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
+                    self.wfile.write(chunk)
+                    self.wfile.write(b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        upstream_port = self.start_upstream(ChunkedHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        connection, response = self.gateway_request(gateway_port)
+        self.assertEqual(response.getheader("Transfer-Encoding"), "chunked")
+        self.assertIsNone(response.getheader("Content-Length"))
+        self.assertEqual(response.read(), b"firstsecond")
+        connection.close()
+
+    def test_head_and_no_body_statuses_keep_http_framing(self) -> None:
+        class NoBodyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_HEAD(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                status = HTTPStatus.NO_CONTENT if self.path == "/204" else HTTPStatus.NOT_MODIFIED
+                self.send_response(status)
+                self.send_header("Content-Length", "11")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+
+        upstream_port = self.start_upstream(NoBodyHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        for method, path, expected_length in (("HEAD", "/", "11"), ("GET", "/204", None), ("GET", "/304", "11")):
+            with self.subTest(method=method, path=path):
+                connection = http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=3)
+                connection.request(method, path)
+                response = connection.getresponse()
+                self.assertEqual(response.status, HTTPStatus.OK if method == "HEAD" else (HTTPStatus.NO_CONTENT if path == "/204" else HTTPStatus.NOT_MODIFIED))
+                self.assertEqual(response.getheader("Content-Length"), expected_length)
+                self.assertIsNone(response.getheader("Transfer-Encoding"))
+                self.assertEqual(response.read(), b"")
+                connection.close()
+
+    def test_upstream_disconnect_after_headers_does_not_create_second_response(self) -> None:
+        class TruncatedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"partial")
+                self.wfile.flush()
+                self.close_connection = True
+                self.request.shutdown(socket.SHUT_RDWR)
+                self.request.close()
+
+        upstream_port = self.start_upstream(TruncatedHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        connection, response = self.gateway_request(gateway_port)
+        self.assertEqual(response.status, HTTPStatus.OK)
+        with self.assertRaises(http.client.IncompleteRead) as raised:
+            response.read()
+        self.assertEqual(raised.exception.partial, b"partial")
+        connection.close()
+
+    def test_client_disconnect_does_not_poison_gateway(self) -> None:
+        class SlowHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/small":
+                    body = b"still healthy"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", str(STREAM_CHUNK_SIZE * 16))
+                self.end_headers()
+                try:
+                    for _ in range(16):
+                        self.wfile.write(b"x" * STREAM_CHUNK_SIZE)
+                        self.wfile.flush()
+                        threading.Event().wait(0.01)
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        upstream_port = self.start_upstream(SlowHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        client = socket.create_connection(("127.0.0.1", gateway_port), timeout=3)
+        client.sendall(b"GET /slow HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        self.read_until_socket(client, b"\r\n\r\n")
+        client.close()
+        time_to_recover = 0.2
+        threading.Event().wait(time_to_recover)
+        connection, response = self.gateway_request(gateway_port, "/small")
+        self.assertEqual(response.status, HTTPStatus.OK)
+        self.assertEqual(response.read(), b"still healthy")
+        connection.close()
+
+    def test_relay_uses_bounded_reads(self) -> None:
+        class FakeResponse:
+            def __init__(self) -> None:
+                self.remaining = STREAM_CHUNK_SIZE * 2 + 7
+                self.max_size = 0
+
+            def read1(self, size: int) -> bytes:
+                self.max_size = max(self.max_size, size)
+                if not self.remaining:
+                    return b""
+                amount = min(size, self.remaining)
+                self.remaining -= amount
+                return b"x" * amount
+
+        class FakeWriter:
+            def __init__(self) -> None:
+                self.data = bytearray()
+
+            def write(self, value: bytes) -> None:
+                self.data.extend(value)
+
+            def flush(self) -> None:
+                pass
+
+        response = FakeResponse()
+        writer = FakeWriter()
+        relay_http_body(response, writer, chunked=False, expected_length=STREAM_CHUNK_SIZE * 2 + 7)
+        self.assertLessEqual(response.max_size, STREAM_CHUNK_SIZE)
+        self.assertEqual(len(writer.data), STREAM_CHUNK_SIZE * 2 + 7)
+
+    @staticmethod
+    def read_until_socket(client: socket.socket, marker: bytes) -> bytes:
+        data = bytearray()
+        while marker not in data:
+            data.extend(client.recv(4096))
+        return bytes(data)
+
+
+class WebSocketUpstream(socketserver.BaseRequestHandler):
+    payload_received = threading.Event()
+
+    def handle(self) -> None:
+        request = self.request
+        request.settimeout(3)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += request.recv(4096)
+        self.assertInUpgrade(data)
+        request.sendall(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\n"
+            b"Upgrade: websocket\r\n"
+            b"X-Upgrade-End-To-End: yes\r\n\r\n"
+        )
+        received = request.recv(4096)
+        if received:
+            type(self).payload_received.set()
+            request.sendall(b"echo:" + received)
+
+    @staticmethod
+    def assertInUpgrade(data: bytes) -> None:
+        if b"Upgrade: websocket" not in data or b"Connection: Upgrade" not in data:
+            raise AssertionError(f"upstream did not receive WebSocket upgrade: {data!r}")
+
+
+class WebSocketIntegrationTest(unittest.TestCase):
+    def test_upgrade_is_a_bidirectional_raw_socket_tunnel(self) -> None:
+        WebSocketUpstream.payload_received.clear()
+        upstream = socketserver.ThreadingTCPServer(("127.0.0.1", 0), WebSocketUpstream)
+        upstream.daemon_threads = True
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+
+        config = GatewayConfig(
+            cookie_name="NATBridgeAccess",
+            login_path="/auth/login",
+            static_prefix="/auth/static/",
+            server_version="NATBridgeAuthGateway/test",
+            upstream_timeout=5,
+            listen_address="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=upstream.server_address[1],
+        )
+        gateway = QuietHTTPServer(
+            ("127.0.0.1", 0), create_handler(config, AlwaysAuthenticated(), NoopTemplates())
+        )
+        gateway_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        gateway_thread.start()
+        client = socket.create_connection(("127.0.0.1", gateway.server_port), timeout=3)
+        try:
+            client.sendall(
+                b"GET /socket HTTP/1.1\r\n"
+                b"Host: gateway\r\n"
+                b"Connection: Upgrade\r\n"
+                b"Upgrade: websocket\r\n"
+                b"Sec-WebSocket-Version: 13\r\n"
+                b"Sec-WebSocket-Key: dGVzdA==\r\n\r\n"
+            )
+            handshake = self.read_until(client, b"\r\n\r\n")
+            self.assertTrue(handshake.startswith(b"HTTP/1.1 101"), handshake)
+            self.assertIn(b"X-Upgrade-End-To-End: yes", handshake)
+            client.sendall(b"client-to-upstream")
+            self.assertEqual(self.read_exact(client, len(b"echo:client-to-upstream")), b"echo:client-to-upstream")
+            self.assertTrue(WebSocketUpstream.payload_received.wait(1))
+        finally:
+            client.close()
+            gateway.shutdown()
+            gateway.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+            gateway_thread.join(timeout=3)
+            upstream_thread.join(timeout=3)
+
+    @staticmethod
+    def read_until(client: socket.socket, marker: bytes) -> bytes:
+        data = bytearray()
+        while marker not in data:
+            data.extend(client.recv(4096))
+        return bytes(data)
+
+    @staticmethod
+    def read_until_socket(client: socket.socket, marker: bytes) -> bytes:
+        data = bytearray()
+        while marker not in data:
+            data.extend(client.recv(4096))
+        return bytes(data)
+
+    @staticmethod
+    def read_exact(client: socket.socket, length: int) -> bytes:
+        data = bytearray()
+        while len(data) < length:
+            data.extend(client.recv(length - len(data)))
+        return bytes(data)
+
+
+if __name__ == "__main__":
+    unittest.main()

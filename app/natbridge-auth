@@ -16,6 +16,13 @@ from natbridge.auth.handlers import create_handler
 from natbridge.auth.templates import LoginTemplates
 
 
+class GatewayServer(ThreadingHTTPServer):
+    # A client is allowed to keep an SSE or WebSocket request open. Do not
+    # make service shutdown wait forever for those request threads.
+    daemon_threads = True
+    block_on_close = False
+
+
 if __name__ == "__main__":
     active_config = Path(
         os.environ.get("NATBRIDGE_ACTIVE_CONFIG", "/var/lib/natbridge/active.conf")
@@ -25,7 +32,7 @@ if __name__ == "__main__":
     configs = load_gateway_configs(active_config) if active_config.exists() else []
     authenticator = Authenticator(AUTH_CONFIG)
     templates = LoginTemplates(AUTH_CONFIG)
-    servers: list[ThreadingHTTPServer] = []
+    servers: list[GatewayServer] = []
     threads: list[threading.Thread] = []
     stopping = threading.Event()
 
@@ -37,7 +44,7 @@ if __name__ == "__main__":
     try:
         for config in configs:
             handler = create_handler(config, authenticator, templates)
-            server = ThreadingHTTPServer((config.listen_address, config.listen_port), handler)
+            server = GatewayServer((config.listen_address, config.listen_port), handler)
             servers.append(server)
         for server in servers:
             thread = threading.Thread(target=server.serve_forever, daemon=True)

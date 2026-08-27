@@ -1,40 +1,100 @@
-"""Authenticated HTTP forwarding to the private upstream service."""
+"""Authenticated HTTP forwarding to the private upstream service.
+
+The gateway deliberately keeps the upstream response open. The handler
+consumes it with bounded reads so large responses never become one in-memory
+``bytes`` object.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 import http.client
-from collections.abc import Mapping
+import socket
 
 from .config import GatewayConfig
 
 
+STREAM_CHUNK_SIZE = 64 * 1024
+
+# Header names listed by a Connection field are added dynamically by
+# hop_by_hop_headers().
 HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
-        "host",
         "keep-alive",
         "proxy-authenticate",
         "proxy-authorization",
+        "proxy-connection",
         "te",
-        "trailers",
+        "trailer",
         "transfer-encoding",
         "upgrade",
     }
 )
 
 
-def forward_request(
+def _connection_tokens(headers: Mapping[str, str]) -> set[str]:
+    tokens: set[str] = set()
+    for key, value in headers.items():
+        if key.lower() == "connection":
+            tokens.update(
+                token.strip().lower()
+                for token in value.split(",")
+                if token.strip()
+            )
+    return tokens
+
+
+def hop_by_hop_headers(headers: Mapping[str, str], *, include_host: bool = False) -> set[str]:
+    excluded = set(HOP_BY_HOP_HEADERS)
+    excluded.update(_connection_tokens(headers))
+    if include_host:
+        excluded.add("host")
+    return excluded
+
+
+def is_websocket_upgrade(headers: Mapping[str, str]) -> bool:
+    return (
+        "upgrade" in _connection_tokens(headers)
+        and headers.get("Upgrade", "").strip().lower() == "websocket"
+    )
+
+
+RequestBody = bytes | bytearray | Iterable[bytes] | None
+
+
+@dataclass(slots=True)
+class UpstreamResponse:
+    connection: http.client.HTTPConnection
+    response: http.client.HTTPResponse
+
+    def close(self) -> None:
+        self.response.close()
+        self.connection.close()
+
+
+def open_upstream(
     config: GatewayConfig,
     method: str,
     path: str,
-    body: bytes | None,
+    body: RequestBody,
     headers: Mapping[str, str],
     client_ip: str,
-) -> tuple[int, str, list[tuple[str, str]], bytes]:
+) -> UpstreamResponse:
+    """Send a request and return its still-open upstream response."""
+
+    websocket_handshake = is_websocket_upgrade(headers)
+    excluded = hop_by_hop_headers(headers, include_host=True)
+    if websocket_handshake:
+        # A WebSocket handshake is the one intentional exception: these two
+        # fields must reach the upstream before the connection becomes a raw
+        # tunnel. Connection-listed extension fields remain excluded.
+        excluded.difference_update({"connection", "upgrade"})
     upstream_headers = {
         key: value
         for key, value in headers.items()
-        if key.lower() not in HOP_BY_HOP_HEADERS
+        if key.lower() not in excluded
     }
     upstream_headers["Host"] = f"{config.upstream_host}:{config.upstream_port}"
     upstream_headers["X-Forwarded-For"] = client_ip
@@ -44,8 +104,97 @@ def forward_request(
         config.upstream_host, config.upstream_port, timeout=config.upstream_timeout
     )
     try:
-        connection.request(method, path, body=body, headers=upstream_headers)
-        response = connection.getresponse()
-        return response.status, response.reason, response.getheaders(), response.read()
-    finally:
+        encode_chunked = body is not None and not isinstance(body, (bytes, bytearray))
+        connection.request(
+            method,
+            path,
+            body=body,
+            headers=upstream_headers,
+            encode_chunked=encode_chunked,
+        )
+        return UpstreamResponse(connection, connection.getresponse())
+    except BaseException:
         connection.close()
+        raise
+
+
+# Retain the old import name while callers migrate to the open-response API.
+forward_request = open_upstream
+
+
+def response_hop_by_hop_headers(
+    headers: Mapping[str, str], *, websocket_handshake: bool = False
+) -> set[str]:
+    excluded = hop_by_hop_headers(headers)
+    if websocket_handshake:
+        # These two fields are required to cross the proxy for a 101 response.
+        excluded.difference_update({"connection", "upgrade"})
+    return excluded
+
+
+def header_items_without_hop_by_hop(
+    headers: list[tuple[str, str]], *, websocket_handshake: bool = False
+) -> list[tuple[str, str]]:
+    excluded = set(HOP_BY_HOP_HEADERS)
+    for key, value in headers:
+        if key.lower() == "connection":
+            excluded.update(
+                token.strip().lower()
+                for token in value.split(",")
+                if token.strip()
+            )
+    if websocket_handshake:
+        excluded.difference_update({"connection", "upgrade"})
+    return [(key, value) for key, value in headers if key.lower() not in excluded]
+
+
+def _read1(reader: object, size: int = STREAM_CHUNK_SIZE) -> bytes:
+    read1 = getattr(reader, "read1", None)
+    if read1 is not None:
+        return read1(size)
+    return getattr(reader, "read")(size)
+
+
+def relay_http_body(
+    response: http.client.HTTPResponse,
+    writer: object,
+    *,
+    chunked: bool,
+    expected_length: int | None = None,
+) -> None:
+    """Relay a response body with bounded reads and downstream framing."""
+
+    remaining = expected_length
+    while True:
+        chunk = _read1(response)
+        if not chunk:
+            break
+        if remaining is not None:
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise http.client.IncompleteRead(b"", expected_length)
+        if chunked:
+            writer.write(f"{len(chunk):X}\r\n".encode("ascii"))
+            writer.write(chunk)
+            writer.write(b"\r\n")
+        else:
+            writer.write(chunk)
+        writer.flush()
+    if remaining not in (None, 0):
+        raise http.client.IncompleteRead(b"", expected_length)
+    if chunked:
+        writer.write(b"0\r\n\r\n")
+        writer.flush()
+
+
+def socket_reader(socket_file: object) -> bytes:
+    """Read one promptly available bounded block from a socket file."""
+
+    return _read1(socket_file)
+
+
+def shutdown_write(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
