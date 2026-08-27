@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 
+from .model import expand_rule
 from .parser import Document
 from .paths import MARK_BASE, MAX_INTERFACES, ROUTE_TABLE_BASE, RULE_PRIORITY_BASE
 from .system import InterfaceAddress, run
@@ -15,13 +16,15 @@ class RouteEntry:
     table: int
     priority: int
     gateway: str | None
+    onlink: bool = False
 
 
 def build_plan(document: Document, addresses: dict[str, InterfaceAddress]) -> list[RouteEntry]:
     interfaces = sorted(
         {
             addresses[rule.public_ip].interface
-            for rule in document.rules
+            for configured in document.rules
+            for rule in expand_rule(configured, addresses)
             if not rule.password
         }
     )
@@ -34,10 +37,12 @@ def build_plan(document: Document, addresses: dict[str, InterfaceAddress]) -> li
             check=False,
         )
         gateway = None
+        onlink = False
         if routes.returncode == 0 and routes.stdout.strip():
             parsed = json.loads(routes.stdout)
             if parsed:
                 gateway = parsed[0].get("gateway")
+                onlink = "onlink" in parsed[0].get("flags", [])
         plan.append(
             RouteEntry(
                 interface=interface,
@@ -45,6 +50,7 @@ def build_plan(document: Document, addresses: dict[str, InterfaceAddress]) -> li
                 table=ROUTE_TABLE_BASE + index,
                 priority=RULE_PRIORITY_BASE + index,
                 gateway=gateway,
+                onlink=onlink,
             )
         )
     _prevalidate_reserved_slots()
@@ -98,10 +104,28 @@ def cleanup_owned() -> None:
 def apply_plan(plan: list[RouteEntry]) -> None:
     cleanup_owned()
     try:
+        main_routes = _main_routes()
         for entry in plan:
+            # A mark-specific table must contain the connected and static
+            # routes from the main table before its ingress-interface default.
+            # Otherwise a DNAT target on another local network would be sent
+            # back out of the interface on which the client entered.
+            for route in main_routes:
+                if route.get("dst") == "default" or not route.get("dev"):
+                    continue
+                run(_route_command(route, entry.table))
+            onlink = entry.onlink or any(
+                route.get("dst") == "default"
+                and route.get("dev") == entry.interface
+                and route.get("gateway") == entry.gateway
+                and "onlink" in route.get("flags", [])
+                for route in main_routes
+            )
             command = ["/usr/sbin/ip", "route", "replace", "default"]
             if entry.gateway:
                 command.extend(["via", entry.gateway])
+                if onlink:
+                    command.append("onlink")
             command.extend(["dev", entry.interface, "table", str(entry.table)])
             run(command)
             run(
@@ -120,6 +144,36 @@ def apply_plan(plan: list[RouteEntry]) -> None:
     except Exception:
         cleanup_owned()
         raise
+
+
+def _main_routes() -> list[dict[str, object]]:
+    result = run(["/usr/sbin/ip", "-j", "-4", "route", "show", "table", "main"])
+    parsed = json.loads(result.stdout)
+    return [route for route in parsed if isinstance(route, dict)]
+
+
+def _route_command(route: dict[str, object], table: int) -> list[str]:
+    destination = str(route.get("dst", "default"))
+    command = ["/usr/sbin/ip", "route", "replace", destination]
+    gateway = route.get("gateway")
+    if gateway:
+        command.extend(["via", str(gateway)])
+        if "onlink" in route.get("flags", []):
+            command.append("onlink")
+    dev = route.get("dev")
+    if dev:
+        command.extend(["dev", str(dev)])
+    source = route.get("prefsrc")
+    if source:
+        command.extend(["src", str(source)])
+    scope = route.get("scope")
+    if scope and not gateway:
+        command.extend(["scope", str(scope)])
+    metric = route.get("metric")
+    if metric is not None:
+        command.extend(["metric", str(metric)])
+    command.extend(["table", str(table)])
+    return command
 
 
 def verify_plan(plan: list[RouteEntry]) -> list[str]:

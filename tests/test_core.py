@@ -4,16 +4,22 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import json
+import subprocess
 
 from natbridge.cli import _compress_ports, _rule_from_text, _split_values
 from natbridge.io import atomic_write, locked
 from natbridge.nft import generate_nft, runtime_rule_errors
 from natbridge.parser import ConfigError, parse_text
-from natbridge.system import InterfaceAddress, ensure_ipv4_forwarding
+from natbridge.routing import RouteEntry, apply_plan, build_plan, marks
+from natbridge.system import InterfaceAddress, ensure_ipv4_forwarding, ipv4_interfaces, validate_ip_text
+from natbridge.auth.config import load_gateway_configs
 from natbridge.validate import validate_document
 
 
 ADDRESS = InterfaceAddress("TestWAN", "1.1.1.1", 24, True)
+LAN = InterfaceAddress("ens18", "192.168.1.99", 24, True)
+SECOND = InterfaceAddress("ens19", "10.20.30.40", 24, True)
 
 
 class ParserTests(unittest.TestCase):
@@ -72,6 +78,38 @@ class ParserTests(unittest.TestCase):
             report = validate_document(document)
         self.assertGreaterEqual(len(report.errors), 4)
         self.assertTrue(any("not assigned" in error for error in report.errors))
+
+    def test_private_entry_ip_is_allowed_when_assigned_locally(self) -> None:
+        document = parse_text(
+            "192.168.1.99:20000 -> 10.0.0.100:80 protocol:tcp pw:n\n"
+        )
+        with patch("natbridge.validate.ipv4_interfaces", return_value={LAN.address: LAN}):
+            self.assertTrue(validate_document(document).ok)
+
+    def test_invalid_entry_categories_are_rejected(self) -> None:
+        for address, expected in (
+            ("127.0.0.1", "loopback"),
+            ("169.254.10.20", "link-local"),
+            ("0.0.0.0", "unspecified"),
+        ):
+            self.assertIn(expected, validate_ip_text(address, public=True) or "")
+        document = parse_text(
+            "192.168.1.88:20000 -> 10.0.0.100:80 protocol:tcp pw:n\n"
+        )
+        with patch("natbridge.validate.ipv4_interfaces", return_value={LAN.address: LAN}):
+            report = validate_document(document)
+        self.assertFalse(report.ok)
+        self.assertTrue(any("usable local interface" in error for error in report.errors))
+
+    def test_all_interfaces_overlaps_explicit_rule(self) -> None:
+        document = parse_text(
+            "*:20000 -> 10.0.0.100:80 protocol:tcp pw:n\n"
+            "192.168.1.99:20000 -> 10.0.0.101:81 protocol:tcp pw:n\n"
+        )
+        with patch("natbridge.validate.ipv4_interfaces", return_value={LAN.address: LAN}):
+            report = validate_document(document)
+        self.assertFalse(report.ok)
+        self.assertTrue(any("conflict" in error for error in report.errors))
 
     def test_batch_split_and_port_ranges(self) -> None:
         self.assertEqual(_split_values(["1,3", "5"]), ["1", "3", "5"])
@@ -160,6 +198,129 @@ class GenerationTests(unittest.TestCase):
                 {ADDRESS.address: ADDRESS},
             )
         self.assertTrue(any("content differs" in error for error in errors))
+
+    def test_all_interfaces_generates_one_dnat_per_local_address(self) -> None:
+        addresses = {LAN.address: LAN, SECOND.address: SECOND}
+        document = parse_text(
+            "*:20000 -> 192.168.1.100:80 protocol:tcp pw:n\n"
+        )
+        generated = generate_nft(document, {"ens18": 0x4E00, "ens19": 0x4E01}, addresses)
+        self.assertEqual(generated.count("dnat to 192.168.1.100:80"), 2)
+        self.assertIn("ip daddr 192.168.1.99 tcp dport 20000", generated)
+        self.assertIn("ip daddr 10.20.30.40 tcp dport 20000", generated)
+        self.assertNotIn("ip daddr 0.0.0.0", generated)
+
+    def test_multi_interface_same_port_has_distinct_marks(self) -> None:
+        addresses = {LAN.address: LAN, SECOND.address: SECOND}
+        document = parse_text(
+            "192.168.1.99:20000 -> 10.0.0.100:80 protocol:tcp pw:n\n"
+            "10.20.30.40:20000 -> 192.168.1.100:80 protocol:tcp pw:n\n"
+        )
+        with patch("natbridge.validate.ipv4_interfaces", return_value=addresses):
+            self.assertTrue(validate_document(document).ok)
+        generated = generate_nft(document, {"ens18": 0x4E00, "ens19": 0x4E01}, addresses)
+        self.assertIn("ip daddr 192.168.1.99 tcp dport 20000 ct mark set 0x4e00", generated)
+        self.assertIn("ip daddr 10.20.30.40 tcp dport 20000 ct mark set 0x4e01", generated)
+
+    def test_generated_nft_passes_nft_check(self) -> None:
+        document = parse_text(
+            "*:20000 -> 192.168.1.100:80 protocol:tcp pw:n\n"
+        )
+        addresses = {LAN.address: LAN, SECOND.address: SECOND}
+        generated = generate_nft(document, {"ens18": 0x4E00, "ens19": 0x4E01}, addresses)
+        path = Path(tempfile.mkdtemp()) / "candidate.nft"
+        path.write_text(generated)
+        try:
+            from natbridge.nft import check_nft
+
+            check_nft(path)
+        finally:
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+
+
+class InterfaceDiscoveryTests(unittest.TestCase):
+    def test_discovers_only_up_non_loopback_usable_addresses(self) -> None:
+        payload = [
+            {"ifname": "lo", "flags": ["LOOPBACK", "UP"], "addr_info": [{"family": "inet", "local": "127.0.0.1", "prefixlen": 8}]},
+            {"ifname": "down0", "flags": [], "addr_info": [{"family": "inet", "local": "10.0.0.2", "prefixlen": 24}]},
+            {"ifname": "ens18", "flags": ["UP"], "addr_info": [
+                {"family": "inet", "local": "192.168.1.99", "prefixlen": 24},
+                {"family": "inet", "local": "169.254.1.2", "prefixlen": 16},
+            ]},
+        ]
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload), stderr="")
+        with patch("natbridge.system.run", return_value=result):
+            addresses = ipv4_interfaces()
+        self.assertEqual(set(addresses), {"192.168.1.99"})
+
+    def test_auth_gateway_expands_all_interfaces_to_concrete_listeners(self) -> None:
+        addresses = {LAN.address: LAN, SECOND.address: SECOND}
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "active.conf"
+            path.write_text("*:20000 -> 192.168.1.100:80 protocol:tcp pw:y\n")
+            with patch("natbridge.auth.config.ipv4_interfaces", return_value=addresses):
+                configs = load_gateway_configs(path)
+        self.assertEqual(
+            [(config.listen_address, config.listen_port) for config in configs],
+            [("10.20.30.40", 20000), ("192.168.1.99", 20000)],
+        )
+
+
+class RoutingTests(unittest.TestCase):
+    def test_plan_contains_all_entry_interfaces(self) -> None:
+        addresses = {LAN.address: LAN, SECOND.address: SECOND}
+        document = parse_text(
+            "192.168.1.99:20000 -> 10.0.0.100:80 protocol:tcp pw:n\n"
+            "10.20.30.40:20000 -> 192.168.1.100:80 protocol:tcp pw:n\n"
+        )
+
+        def fake_run(argv, **kwargs):
+            if argv[3:6] == ["route", "show", "default"]:
+                interface = argv[-1]
+                gateway = "192.168.1.1" if interface == "ens18" else "10.20.30.1"
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([{"gateway": gateway}]), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+        with patch("natbridge.routing.run", side_effect=fake_run):
+            plan = build_plan(document, addresses)
+        self.assertEqual([entry.interface for entry in plan], ["ens18", "ens19"])
+
+    def test_apply_plan_copies_main_networks_and_preserves_onlink_gateway(self) -> None:
+        calls: list[list[str]] = []
+        main_routes = [
+            {"dst": "192.168.1.0/24", "dev": "ens18", "scope": "link", "prefsrc": "192.168.1.99"},
+            {"dst": "10.20.30.0/24", "dev": "ens19", "scope": "link", "prefsrc": "10.20.30.40"},
+            {"dst": "default", "gateway": "192.168.1.1", "dev": "ens18", "flags": ["onlink"]},
+        ]
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:3] == ["rule", "del"]:
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+            if argv[1:4] == ["route", "flush", "table"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "main"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(main_routes), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        plan = [RouteEntry("ens18", 0x4E00, 20100, 12000, "192.168.1.1", True)]
+        with patch("natbridge.routing.run", side_effect=fake_run):
+            apply_plan(plan)
+        self.assertIn(
+            [
+                "/usr/sbin/ip", "route", "replace", "10.20.30.0/24", "dev", "ens19",
+                "src", "10.20.30.40", "scope", "link", "table", "20100",
+            ],
+            calls,
+        )
+        self.assertIn(
+            [
+                "/usr/sbin/ip", "route", "replace", "default", "via", "192.168.1.1",
+                "onlink", "dev", "ens18", "table", "20100",
+            ],
+            calls,
+        )
 
 
 class AtomicWriteTests(unittest.TestCase):

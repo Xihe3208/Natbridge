@@ -50,18 +50,34 @@ def ipv4_interfaces() -> dict[str, InterfaceAddress]:
     result = run(["/usr/sbin/ip", "-j", "-4", "address", "show"])
     output: dict[str, InterfaceAddress] = {}
     for interface in json.loads(result.stdout):
+        if interface.get("ifname") == "lo":
+            continue
         up = "UP" in interface.get("flags", [])
+        if not up:
+            continue
         for address in interface.get("addr_info", []):
             if address.get("family") != "inet":
                 continue
             local = address.get("local")
-            if local:
-                output[local] = InterfaceAddress(
-                    interface=interface["ifname"],
-                    address=local,
-                    prefixlen=int(address["prefixlen"]),
-                    up=up,
-                )
+            if not local:
+                continue
+            prefixlen = int(address["prefixlen"])
+            if validate_ip_text(local, public=False):
+                continue
+            # ip(8) reports the subnet broadcast separately.  Reject an
+            # address which is itself the broadcast for its assigned prefix.
+            network = ipaddress.IPv4Network(f"{local}/{prefixlen}", strict=False)
+            is_broadcast = address.get("broadcast") == local or (
+                prefixlen < 31 and ipaddress.IPv4Address(local) == network.broadcast_address
+            )
+            if is_broadcast:
+                continue
+            output[local] = InterfaceAddress(
+                interface=interface["ifname"],
+                address=local,
+                prefixlen=prefixlen,
+                up=up,
+            )
     return output
 
 
@@ -70,10 +86,14 @@ def validate_ip_text(value: str, *, public: bool) -> str | None:
         address = ipaddress.IPv4Address(value)
     except ipaddress.AddressValueError:
         return "must be a valid IPv4 address"
-    if address.is_unspecified or address.is_multicast or address.is_loopback or address.is_reserved:
+    if (
+        address.is_unspecified
+        or address.is_multicast
+        or address.is_loopback
+        or address.is_reserved
+        or address == ipaddress.IPv4Address("255.255.255.255")
+    ):
         return "cannot be unspecified, multicast, loopback, or reserved"
     if address.is_link_local:
         return "cannot be link-local"
-    if public and address.is_private:
-        return "public address cannot be private"
     return None

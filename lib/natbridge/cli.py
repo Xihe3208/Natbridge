@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .io import locked
-from .model import Rule
+from .model import ALL_INTERFACES, Rule, expand_rule
 from .parser import ConfigError, Document, parse_file, parse_text
 from .paths import (
     ACTIVE_CONFIG_PATH,
@@ -17,7 +17,7 @@ from .paths import (
     LAST_GOOD_PATH,
     REJECTED_DIR,
 )
-from .system import CommandError, ipv4_interfaces, run, validate_ip_text
+from .system import CommandError, ipv4_interfaces, run
 from .transaction import (
     ApplyError,
     check_candidate,
@@ -72,6 +72,18 @@ def _select(document: Document, selector: str) -> int:
     raise ValueError(f"rule selector not found: {selector}")
 
 
+def _rules_conflict(left: Rule, right: Rule) -> bool:
+    return (
+        left.protocol == right.protocol
+        and left.public_port == right.public_port
+        and (
+            left.public_ip == right.public_ip
+            or left.public_ip == ALL_INTERFACES
+            or right.public_ip == ALL_INTERFACES
+        )
+    )
+
+
 def _print_rules(document: Document) -> None:
     addresses = ipv4_interfaces()
     if not document.rules:
@@ -80,7 +92,11 @@ def _print_rules(document: Document) -> None:
     groups: dict[str, dict[str, list[tuple[int, Rule]]]] = {}
     for index, rule in enumerate(document.rules, 1):
         interface = addresses.get(rule.public_ip)
-        name = interface.interface if interface else "interface missing"
+        name = (
+            "all usable interfaces"
+            if rule.public_ip == ALL_INTERFACES
+            else interface.interface if interface else "interface missing"
+        )
         groups.setdefault(name, {}).setdefault(rule.public_ip, []).append((index, rule))
     for interface, ip_groups in groups.items():
         print(interface)
@@ -117,24 +133,32 @@ def _compress_ports(ports: list[int]) -> str:
 def _print_available(document: Document) -> None:
     addresses = ipv4_interfaces()
     print("Available:\n")
-    eligible = [
-        item
-        for item in addresses.values()
-        if item.up and item.interface != "lo" and validate_ip_text(item.address, public=True) is None
-    ]
+    print("  Use *:<port> to create one mapping for every usable local IPv4 address.")
+    eligible = list(addresses.values())
     if not eligible:
-        print("  No usable public interface/IP is currently available.")
+        print("  No usable local interface/IP is currently available.")
+    effective_rules = [
+        rule
+        for configured in document.rules
+        for rule in expand_rule(configured, addresses)
+    ]
     for address in sorted(eligible, key=lambda item: (item.interface, item.address)):
-        tcp = [r.public_port for r in document.rules if r.public_ip == address.address and r.protocol == "tcp"]
-        udp = [r.public_port for r in document.rules if r.public_ip == address.address and r.protocol == "udp"]
+        tcp = [r.public_port for r in effective_rules if r.public_ip == address.address and r.protocol == "tcp"]
+        udp = [r.public_port for r in effective_rules if r.public_ip == address.address and r.protocol == "udp"]
         print(address.interface)
         print(f"└─ {address.address}")
         print(f"   Used TCP: {_compress_ports(tcp)}")
         print(f"   Used UDP: {_compress_ports(udp)}")
-    missing = sorted({rule.public_ip for rule in document.rules if rule.public_ip not in addresses})
+    missing = sorted(
+        {
+            rule.public_ip
+            for rule in document.rules
+            if rule.public_ip != ALL_INTERFACES and rule.public_ip not in addresses
+        }
+    )
     for address in missing:
-        tcp = [r.public_port for r in document.rules if r.public_ip == address and r.protocol == "tcp"]
-        udp = [r.public_port for r in document.rules if r.public_ip == address and r.protocol == "udp"]
+        tcp = [r.public_port for r in effective_rules if r.public_ip == address and r.protocol == "tcp"]
+        udp = [r.public_port for r in effective_rules if r.public_ip == address and r.protocol == "udp"]
         print("interface missing")
         print(f"└─ {address} (unavailable)")
         print(f"   Used TCP: {_compress_ports(tcp)}")
@@ -178,7 +202,10 @@ def command_add(args: argparse.Namespace) -> int:
                 if not _warn_http(rule, args.yes):
                     failures.append(f"{rule.canonical()} (HTTP confirmation declined)")
                     continue
-                conflict = next((i for i, old in enumerate(candidate.rules) if old.key == rule.key), None)
+                conflict = next(
+                    (i for i, old in enumerate(candidate.rules) if _rules_conflict(old, rule)),
+                    None,
+                )
                 if conflict is not None:
                     old = candidate.rules[conflict]
                     print(f"Conflict: {old.canonical()}")
@@ -228,7 +255,7 @@ def command_edit(args: argparse.Namespace) -> int:
             print("Cancelled.")
             return 1
         conflict = next(
-            (i for i, rule in enumerate(document.rules) if i != index and rule.key == replacement.key),
+            (i for i, rule in enumerate(document.rules) if i != index and _rules_conflict(rule, replacement)),
             None,
         )
         if conflict is not None:
@@ -482,11 +509,18 @@ def command_status(_: argparse.Namespace) -> int:
         for name, state in services.items():
             print(f"Service {name}: {state}")
         for rule in desired.rules:
+            if rule.public_ip == ALL_INTERFACES:
+                available = ", ".join(
+                    f"{item.interface}:{item.address}"
+                    for item in sorted(addresses.values(), key=lambda item: (item.interface, item.address))
+                ) or "none"
+                print(f"Interface *: all usable local interface IPs ({available})")
+                continue
             interface = addresses.get(rule.public_ip)
             if interface:
-                print(f"Interface {rule.public_ip}: {interface.interface} ({'up' if interface.up else 'down'})")
+                print(f"Interface {rule.public_ip}: {interface.interface} (up)")
             else:
-                print(f"Interface {rule.public_ip}: unavailable / interface missing")
+                print(f"Interface {rule.public_ip}: unavailable / usable interface missing")
     return 0 if overall == "OK" else 2
 
 

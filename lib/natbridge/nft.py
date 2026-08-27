@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .model import expand_rule
 from .parser import Document
 from .paths import NFT_TABLE
 from .system import CommandError, run
@@ -38,17 +39,18 @@ def generate_nft(document: Document, interface_marks: dict[str, int], ip_interfa
             "        type nat hook prerouting priority dstnat - 10; policy accept;",
         ]
     )
-    for rule in document.rules:
-        if rule.password:
-            continue
-        interface = ip_interfaces[rule.public_ip].interface
-        mark = interface_marks[interface]
-        lines.append(
-            "        "
-            f"ip daddr {rule.public_ip} {rule.protocol} dport {rule.public_port} "
-            f"ct mark set {hex(mark)} dnat to {rule.target_ip}:{rule.target_port} "
-            f"comment {_quoted('natbridge:' + rule.rule_id)}"
-        )
+    for configured in document.rules:
+        for rule in expand_rule(configured, ip_interfaces):
+            if rule.password:
+                continue
+            interface = ip_interfaces[rule.public_ip].interface
+            mark = interface_marks[interface]
+            lines.append(
+                "        "
+                f"ip daddr {rule.public_ip} {rule.protocol} dport {rule.public_port} "
+                f"ct mark set {hex(mark)} dnat to {rule.target_ip}:{rule.target_port} "
+                f"comment {_quoted('natbridge:' + rule.rule_id)}"
+            )
     lines.extend(
         [
             "    }",
@@ -146,7 +148,12 @@ def runtime_rule_errors(document: Document, interface_marks: dict[str, int], ip_
         if "rule" in item and item["rule"].get("table") == NFT_TABLE
     ]
     direct_actual = [rule for rule in actual_rules if rule.get("chain") == "prerouting"]
-    expected_direct = [rule for rule in document.rules if not rule.password]
+    expected_direct = [
+        rule
+        for configured in document.rules
+        for rule in expand_rule(configured, ip_interfaces)
+        if not rule.password
+    ]
     if len(direct_actual) != len(expected_direct):
         errors.append(
             f"managed DNAT rule count differs: expected {len(expected_direct)}, got {len(direct_actual)}"

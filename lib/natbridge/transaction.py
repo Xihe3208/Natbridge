@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .io import atomic_write, stage_file
+from .model import expand_rule
 from .nft import apply_nft, check_nft, generate_nft, remove_managed_table, runtime_rule_errors
 from .parser import Document, parse_file
 from .paths import (
@@ -51,7 +52,7 @@ def prepare(document: Document) -> Prepared:
     validation = validate_document(document, require_interfaces=True)
     if not validation.ok:
         raise ApplyError("validation failed:\n" + "\n".join(validation.errors))
-    _prevalidate_auth_listeners(document)
+    _prevalidate_auth_listeners(document, validation.interfaces)
     plan = build_plan(document, validation.interfaces)
     nft_text = generate_nft(document, marks(plan), validation.interfaces)
     nft_path = stage_file(RUN_DIR, "candidate.nft", nft_text)
@@ -72,8 +73,13 @@ def check_candidate(document: Document) -> tuple[ValidationReport, list[RouteEnt
         prepared.nft_path.unlink(missing_ok=True)
 
 
-def _prevalidate_auth_listeners(document: Document) -> None:
-    protected = {(rule.public_ip, rule.public_port) for rule in document.rules if rule.password}
+def _prevalidate_auth_listeners(document: Document, addresses: dict[str, object]) -> None:
+    protected = {
+        (rule.public_ip, rule.public_port)
+        for configured in document.rules
+        for rule in expand_rule(configured, addresses)
+        if rule.password
+    }
     if not protected:
         return
     pid_result = run(
@@ -135,24 +141,25 @@ def _restart_auth() -> None:
         raise ApplyError("authentication gateway did not become active")
 
 
-def _verify_auth(document: Document) -> list[str]:
+def _verify_auth(document: Document, addresses: dict[str, object]) -> list[str]:
     errors: list[str] = []
-    for rule in document.rules:
-        if not rule.password:
-            continue
-        connection: http.client.HTTPConnection | None = None
-        try:
-            connection = http.client.HTTPConnection(rule.public_ip, rule.public_port, timeout=2)
-            connection.request("GET", "/")
-            response = connection.getresponse()
-            response.read()
-            if response.status != 401:
-                errors.append(f"{rule.key_text}: expected auth HTTP 401, got {response.status}")
-        except OSError as error:
-            errors.append(f"{rule.key_text}: auth listener unavailable: {error}")
-        finally:
-            if connection is not None:
-                connection.close()
+    for configured in document.rules:
+        for rule in expand_rule(configured, addresses):
+            if not rule.password:
+                continue
+            connection: http.client.HTTPConnection | None = None
+            try:
+                connection = http.client.HTTPConnection(rule.public_ip, rule.public_port, timeout=2)
+                connection.request("GET", "/")
+                response = connection.getresponse()
+                response.read()
+                if response.status != 401:
+                    errors.append(f"{rule.key_text}: expected auth HTTP 401, got {response.status}")
+            except OSError as error:
+                errors.append(f"{rule.key_text}: auth listener unavailable: {error}")
+            finally:
+                if connection is not None:
+                    connection.close()
     return errors
 
 
@@ -164,7 +171,7 @@ def verify_runtime(document: Document, plan: list[RouteEntry]) -> list[str]:
     else:
         errors.extend(runtime_rule_errors(document, marks(plan), validation.interfaces))
     errors.extend(verify_plan(plan))
-    errors.extend(_verify_auth(document))
+    errors.extend(_verify_auth(document, validation.interfaces))
     return errors
 
 

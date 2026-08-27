@@ -49,12 +49,18 @@ active / last-good
 规则格式为一行一条，允许空行和 `#` 注释：
 
 ```text
-<PUBLIC_IP>:20000 -> 10.0.0.10:80 protocol:tcp pw:y
-<PUBLIC_IP>:20001 -> 10.0.0.11:88 protocol:tcp pw:n
-<PUBLIC_IP>:20002 -> 10.0.0.12:5000 protocol:udp pw:n
+<ENTRY_IP>:20000 -> 10.0.0.10:80 protocol:tcp pw:y
+<ENTRY_IP>:20001 -> 10.0.0.11:88 protocol:tcp pw:n
+<ENTRY_IP>:20002 -> 10.0.0.12:5000 protocol:udp pw:n
+# Convenience form: expand to every usable local IPv4 on reload/reconcile.
+*:20003 -> 192.168.1.100:80 protocol:tcp pw:n
 ```
 
-冲突键为公网 IP、协议和公网端口。`pw:y` 仅支持 HTTP over TCP；UDP 或非 HTTP TCP 不能使用现有网页认证。
+入口 IP 必须是本机 UP 状态、非 `lo` 网卡实际拥有的合法 IPv4，可以是公网或内网地址（例如 `192.168.1.99`）。仍拒绝 `0.0.0.0`、回环、组播、广播、保留、链路本地以及不属于本机网卡的地址。目标 IP 可以使用内网地址。
+
+入口写成 `*` 时，NATBridge 会在校验和部署时展开为所有当前可用网卡 IPv4；例如 `*:20000 -> 192.168.1.100:80 protocol:tcp pw:n` 会生成每个网卡地址的一条 DNAT 规则。网卡或地址变化后执行 `nat reload`（或让 reconcile 恢复 last-good）即可重新展开。不要使用 `0.0.0.0` 代替 `*`。
+
+冲突键为入口 IP、协议和入口端口；不同网卡的不同入口 IP 可以使用相同端口，同一入口 IP/协议/端口仍不能重复。`pw:y` 仅支持 HTTP over TCP；UDP 或非 HTTP TCP 不能使用现有网页认证。
 
 手工修改不会自动应用：
 
@@ -129,20 +135,20 @@ NATBridge 当前发布目标为 Debian 13 amd64。普通用户优先直接安装
 
 ### 首选：安装 GitHub Release
 
-打开 [v0.1.1 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.1)，下载附件 `natbridge_0.1.1_amd64.deb`，然后在下载目录执行：
+打开 [v0.1.2 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.2)，下载附件 `natbridge_0.1.2_amd64.deb`，然后在下载目录执行：
 
 ```bash
-sha256sum natbridge_0.1.1_amd64.deb
-# 应为：05d11a7f31932de4c6e397d6b4f7b602feab1052b36c9400befc290c106b5ee8
-sudo apt install ./natbridge_0.1.1_amd64.deb
+sha256sum natbridge_0.1.2_amd64.deb
+# 应为：待发布包构建后以 `dist/SHA256SUMS` 为准
+sudo apt install ./natbridge_0.1.2_amd64.deb
 ```
 
 也可以直接下载 Release 附件：
 
 ```bash
-curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.1/natbridge_0.1.1_amd64.deb
-sha256sum natbridge_0.1.1_amd64.deb
-sudo apt install ./natbridge_0.1.1_amd64.deb
+curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.2/natbridge_0.1.2_amd64.deb
+sha256sum natbridge_0.1.2_amd64.deb
+sudo apt install ./natbridge_0.1.2_amd64.deb
 ```
 
 安装后可直接使用：
@@ -173,7 +179,7 @@ sudo apt install --no-install-recommends debhelper-compat dpkg-dev git iproute2 
 sudo git clone git@github.com:Xihe3208/natbridge.git /opt/natbridge
 cd /opt/natbridge
 ./build-deb.sh
-sudo apt install ./dist/natbridge_0.1.1_amd64.deb
+sudo apt install ./dist/natbridge_0.1.2_amd64.deb
 ```
 
 如果仓库已经 clone 到 `/opt/natbridge`，从 `cd /opt/natbridge` 开始即可。构建脚本会校验 `VERSION` 与 Debian changelog 一致，并生成 `dist/SHA256SUMS`。
@@ -181,7 +187,7 @@ sudo apt install ./dist/natbridge_0.1.1_amd64.deb
 后续版本使用对应的包文件升级，例如：
 
 ```bash
-sudo apt install ./dist/natbridge_0.1.1_amd64.deb
+sudo apt install ./dist/natbridge_0.1.2_amd64.deb
 ```
 
 首次安装会创建空的 `/etc/natbridge/rules.conf`、安全默认的 `/etc/natbridge/natbridge.conf`，以及 `/var/lib/natbridge/` 下的认证、生成文件、备份和 rejected 目录。不会预置真实 NAT 规则；认证 secret 在缺失时生成并保持 `0600` 权限。`natbridge-auth.service` 和 `natbridge-reconcile.timer` 默认启用，`natbridge.service` 是按需执行的 oneshot 恢复单元。

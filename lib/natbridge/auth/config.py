@@ -5,6 +5,9 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 
+from natbridge.model import expand_rule
+from natbridge.system import ipv4_interfaces
+
 
 DEFAULT_CONFIG_PATH = Path("/etc/natbridge/natbridge.conf")
 
@@ -58,6 +61,7 @@ def load_gateway_configs(path: Path) -> list[GatewayConfig]:
     from natbridge.parser import parse_file
 
     document = parse_file(path)
+    addresses = ipv4_interfaces()
     return [
         GatewayConfig(
             **AUTH_CONFIG.__dict__,
@@ -66,6 +70,7 @@ def load_gateway_configs(path: Path) -> list[GatewayConfig]:
             upstream_host=rule.target_ip,
             upstream_port=rule.target_port,
         )
-        for rule in document.rules
+        for configured in document.rules
+        for rule in expand_rule(configured, addresses)
         if rule.password
     ]
