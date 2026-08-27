@@ -21,7 +21,8 @@ NATBridge 是配置驱动的 IPv4 端口转发管理器。正式命令为 `nat`�
 /etc/natbridge/rules.conf          # 唯一端口映射配置源
 /etc/natbridge/natbridge.conf      # 认证及全局配置
 /var/lib/natbridge/                # active、last-good、备份、rejected 和认证密钥
-/run/natbridge/                    # 锁和事务候选临时文件
+/run/natbridge/                    # 事务候选和运行时临时文件
+/run/lock/natbridge.lock           # 不随运行时清理删除的全局事务锁
 /usr/bin/nat                      # 指向 /opt/natbridge/app/nat（Debian 包）
 /lib/systemd/system/natbridge*    # Debian 包安装的 systemd unit
 ```
@@ -91,7 +92,7 @@ nat status
 nat uninstall
 ```
 
-所有写操作共享 `/run/natbridge/transaction.lock`，并执行候选生成、验证、认证更新、routing 更新、nftables 应用和最终运行态验证。失败候选进入 `/var/lib/natbridge/rejected/`；只有成功提交才生成最近五份历史备份。
+所有需要事务互斥的 `nat` 操作共享 `/run/lock/natbridge.lock`，并执行候选生成、验证、认证更新、routing 更新、nftables 应用和最终运行态验证。锁不位于会被卸载清理的 `/run/natbridge/` 中。失败候选进入 `/var/lib/natbridge/rejected/`；只有成功提交才生成最近五份历史备份。
 
 ## HTTP 认证
 
@@ -203,6 +204,8 @@ active/last-good、生成的 nftables、备份、rejected 或 applied runtime st
 和 `sudo apt purge natbridge` 都会停止服务、删除 NATBridge 自己的 nftables
 与 policy routing 状态，并删除 `/etc/natbridge/`、`/var/lib/natbridge/`、
 `/run/natbridge/` 及认证数据。它们始终是完全删除；包管理流程不询问交互确认。
+安装、升级以及包管理器卸载脚本也使用同一把 `/run/lock/natbridge.lock`；
+该锁文件不属于上述会被删除的运行时目录。
 
 ### 开发者：从源码构建 `.deb`
 

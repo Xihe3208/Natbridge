@@ -17,7 +17,8 @@ BACKUP_DIR = STATE_DIR / "backups"
 REJECTED_DIR = STATE_DIR / "rejected"
 RUN_DIR = Path("/run/natbridge")
 AUTH_RUNTIME_DIR = Path("/run/natbridge-auth")
-LOCK_PATH = RUN_DIR / "transaction.lock"
+LOCK_PATH = Path("/run/lock/natbridge.lock")
+LOCK_HELD_ENV = "NATBRIDGE_LOCK_HELD"
 IPV4_FORWARDING_CONFIG_PATH = Path("/etc/sysctl.d/99-natbridge-ip-forward.conf")
 IPV4_FORWARDING_STATE_PATH = STATE_DIR / "ip-forwarding.json"
 

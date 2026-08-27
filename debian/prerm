@@ -8,6 +8,9 @@ case "$1" in
         if [ "$keep_config" = 1 ]; then
             cleanup_mode=--keep-config
         fi
+        # cleanup.py acquires /run/lock/natbridge.lock for direct apt/dpkg
+        # removal. nat uninstall sets NATBRIDGE_LOCK_HELD while it keeps the
+        # same lock across dpkg --remove, so this child must not reacquire it.
         if [ -f /opt/natbridge/lib/natbridge/cleanup.py ]; then
             PYTHONPATH=/opt/natbridge/lib /usr/bin/python3 -m natbridge.cleanup "$cleanup_mode"
         fi

@@ -17,6 +17,7 @@ from .paths import (
     BACKUP_DIR,
     CONFIG_PATH,
     LAST_GOOD_PATH,
+    LOCK_HELD_ENV,
     REJECTED_DIR,
 )
 from .system import (
@@ -649,6 +650,10 @@ def _remove_package(*, keep_configuration: bool) -> None:
         return
     environment = os.environ.copy()
     environment["NATBRIDGE_REMOVE_KEEP_CONFIG"] = "1" if keep_configuration else "0"
+    # nat uninstall keeps the transaction lock while dpkg runs prerm/postrm.
+    # The maintainer scripts use this marker to avoid trying to acquire the
+    # same lock again in a child process.
+    environment[LOCK_HELD_ENV] = "1"
     result = run(
         ["/usr/bin/dpkg", "--remove", PACKAGE_NAME],
         check=False,

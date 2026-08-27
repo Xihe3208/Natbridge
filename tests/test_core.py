@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import multiprocessing
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import json
@@ -9,6 +11,7 @@ import subprocess
 
 from natbridge.cli import _compress_ports, _rule_from_text, _split_selectors, _split_values
 from natbridge.io import atomic_write, locked
+from natbridge.paths import LOCK_PATH, RUN_DIR
 from natbridge.nft import generate_nft, runtime_rule_errors
 from natbridge.parser import ConfigError, parse_text
 from natbridge.paths import ROUTING_PROTOCOL
@@ -613,6 +616,56 @@ class AtomicWriteTests(unittest.TestCase):
                     with self.assertRaises(TimeoutError):
                         with locked(exclusive=True, timeout=0.01):
                             pass
+
+    def test_global_lock_is_not_inside_runtime_directory(self) -> None:
+        self.assertEqual(LOCK_PATH, Path("/run/lock/natbridge.lock"))
+        self.assertNotEqual(LOCK_PATH.parent, RUN_DIR)
+
+    def test_separate_processes_never_enter_transaction_region_together(self) -> None:
+        context = multiprocessing.get_context("fork")
+        with tempfile.TemporaryDirectory() as temporary:
+            lock_path = Path(temporary) / "natbridge.lock"
+            started = context.Event()
+            active = context.Value("i", 0)
+            maximum = context.Value("i", 0)
+            entered = context.Queue()
+            processes = [
+                context.Process(
+                    target=_lock_transaction_worker,
+                    args=(str(lock_path), started, active, maximum, entered),
+                )
+                for _ in range(2)
+            ]
+            for process in processes:
+                process.start()
+            started.set()
+            for process in processes:
+                process.join(5)
+
+            self.assertTrue(all(process.exitcode == 0 for process in processes))
+            self.assertEqual([entered.get(timeout=1) for _ in processes], [True, True])
+            self.assertEqual(maximum.value, 1)
+
+
+def _lock_transaction_worker(
+    lock_path: str,
+    started: multiprocessing.synchronize.Event,
+    active: multiprocessing.sharedctypes.Synchronized,
+    maximum: multiprocessing.sharedctypes.Synchronized,
+    entered: multiprocessing.queues.Queue,
+) -> None:
+    import natbridge.io as io
+
+    io.LOCK_PATH = Path(lock_path)
+    started.wait(2)
+    with io.locked(exclusive=True, timeout=2):
+        with active.get_lock():
+            active.value += 1
+            maximum.value = max(maximum.value, active.value)
+        entered.put(True)
+        time.sleep(0.2)
+        with active.get_lock():
+            active.value -= 1
 
 
 if __name__ == "__main__":

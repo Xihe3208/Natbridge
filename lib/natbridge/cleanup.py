@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 from pathlib import Path
 
+from .io import locked
 from .nft import remove_managed_table
 from .ownership import OwnershipError, label_name, load_label_bit, load_owner_id
 from .paths import (
@@ -13,6 +15,7 @@ from .paths import (
     CONFIG_DIR,
     OWNER_ID_PATH,
     OWNER_LABEL_BIT_PATH,
+    LOCK_HELD_ENV,
     RUN_DIR,
     STATE_DIR,
 )
@@ -206,7 +209,11 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--remove-all", action="store_true")
     args = parser.parse_args(argv)
     keep_configuration = args.keep_config
-    cleanup_for_uninstall(keep_configuration=keep_configuration)
+    if os.environ.get(LOCK_HELD_ENV) == "1":
+        cleanup_for_uninstall(keep_configuration=keep_configuration)
+    else:
+        with locked(exclusive=True):
+            cleanup_for_uninstall(keep_configuration=keep_configuration)
     return 0
 
 

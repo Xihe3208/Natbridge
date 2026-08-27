@@ -1,6 +1,14 @@
 #!/bin/sh
 set -e
 
+if [ "${NATBRIDGE_LOCK_HELD:-0}" != 1 ]; then
+    if [ ! -d /run/lock ]; then
+        install -d -m 0755 /run/lock
+    fi
+    exec 9>>/run/lock/natbridge.lock
+    /usr/bin/flock -x -w 15 9
+fi
+
 case "$1" in
     configure)
         install -d -m 0755 /etc/natbridge

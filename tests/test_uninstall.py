@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from natbridge.cli import command_uninstall, main
-from natbridge.cleanup import remove_runtime_data, stop_services
+from natbridge.cli import _remove_package, command_uninstall, main
+from natbridge.cleanup import main as cleanup_main, remove_runtime_data, stop_services
+from natbridge.paths import LOCK_HELD_ENV
 
 
 class UninstallCliTests(unittest.TestCase):
@@ -57,6 +60,47 @@ class UninstallCliTests(unittest.TestCase):
         self.assertEqual(result, 0)
         cleanup.assert_called_once_with(keep_configuration=False)
         remove_package.assert_called_once_with(keep_configuration=False)
+
+    def test_uninstall_holds_lock_through_package_removal(self) -> None:
+        events: list[str] = []
+
+        @contextmanager
+        def fake_lock(**_: object):
+            events.append("lock acquired")
+            try:
+                yield
+            finally:
+                events.append("lock released")
+
+        def cleanup(**_: object) -> None:
+            self.assertEqual(events, ["lock acquired"])
+            events.append("cleanup")
+
+        def remove_package(**_: object) -> None:
+            self.assertEqual(events, ["lock acquired", "cleanup"])
+            events.append("package removal")
+
+        with (
+            patch("builtins.input", side_effect=["2", "y"]),
+            patch("natbridge.cli._confirm", return_value=True),
+            patch("natbridge.cli.locked", side_effect=fake_lock),
+            patch("natbridge.cli.cleanup_for_uninstall", side_effect=cleanup),
+            patch("natbridge.cli._remove_package", side_effect=remove_package),
+        ):
+            result = command_uninstall(type("Args", (), {})())
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["lock acquired", "cleanup", "package removal", "lock released"])
+
+    def test_package_removal_passes_outer_lock_marker_to_dpkg(self) -> None:
+        result = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with (
+            patch("natbridge.cli._package_is_installed", return_value=True),
+            patch("natbridge.cli.run", return_value=result) as run,
+        ):
+            _remove_package(keep_configuration=False)
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual(environment[LOCK_HELD_ENV], "1")
 
     def test_invalid_mode_has_no_side_effect(self) -> None:
         with (
@@ -114,6 +158,15 @@ class RuntimeDataCleanupTests(unittest.TestCase):
                 ["/usr/bin/systemctl", "disable", "natbridge-auth.service"],
             ],
         )
+    def test_cleanup_entrypoint_acquires_global_lock(self) -> None:
+        with (
+            patch("natbridge.cleanup.locked") as lock,
+            patch("natbridge.cleanup.cleanup_for_uninstall") as cleanup,
+        ):
+            result = cleanup_main(["--remove-all"])
+        self.assertEqual(result, 0)
+        lock.assert_called_once_with(exclusive=True)
+        cleanup.assert_called_once_with(keep_configuration=False)
 
     def test_keep_configuration_preserves_only_config_and_secret(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -122,6 +175,7 @@ class RuntimeDataCleanupTests(unittest.TestCase):
             state = root / "var" / "lib" / "natbridge"
             run_dir = root / "run" / "natbridge"
             auth_run = root / "run" / "natbridge-auth"
+            global_lock = root / "run" / "lock" / "natbridge.lock"
             config.mkdir(parents=True)
             (config / "rules.conf").write_text("rules\n")
             (config / "natbridge.conf").write_text("auth\n")
@@ -131,7 +185,8 @@ class RuntimeDataCleanupTests(unittest.TestCase):
             (state / "backups").mkdir()
             (state / "backups" / "old").write_text("old\n")
             run_dir.mkdir(parents=True)
-            (run_dir / "transaction.lock").write_text("lock\n")
+            global_lock.parent.mkdir(parents=True)
+            global_lock.write_text("pid=123\n")
             auth_run.mkdir(parents=True)
             with (
                 patch("natbridge.cleanup.CONFIG_DIR", config),
@@ -147,6 +202,7 @@ class RuntimeDataCleanupTests(unittest.TestCase):
             self.assertFalse((state / "backups").exists())
             self.assertFalse(run_dir.exists())
             self.assertFalse(auth_run.exists())
+            self.assertEqual(global_lock.read_text(), "pid=123\n")
 
     def test_complete_cleanup_removes_config_and_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

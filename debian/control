@@ -8,7 +8,7 @@ Rules-Requires-Root: no
 
 Package: natbridge
 Architecture: amd64
-Depends: ${misc:Depends}, conntrack, python3 (>= 3.10), iproute2, nftables, procps, systemd
+Depends: ${misc:Depends}, conntrack, python3 (>= 3.10), iproute2, nftables, procps, systemd, util-linux
 Description: configuration-driven IPv4 NAT and authenticated gateway
  NATBridge manages IPv4 port forwarding with nftables, policy routing,
  and an optional authenticated HTTP gateway.
