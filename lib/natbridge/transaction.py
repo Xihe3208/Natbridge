@@ -29,6 +29,7 @@ from .routing import (
     build_plan,
     deserialize_plan,
     marks,
+    saved_routing_state,
     serialize_plan,
     verify_plan,
 )
@@ -126,7 +127,8 @@ def _ensure_forwarding_if_needed(document: Document) -> None:
 
 def _state() -> dict[str, object]:
     try:
-        return json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
+        payload = json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
@@ -135,12 +137,14 @@ def _write_state(
     document: Document,
     plan: list[RouteEntry],
     owner_id: str | None = None,
+    owned_routes: list[dict[str, object]] | None = None,
 ) -> None:
     payload = {
         "owner_id": owner_id if owner_id is not None else load_owner_id(),
         "digest": document.digest,
         "applied_at": datetime.now(timezone.utc).isoformat(),
         "routing": serialize_plan(plan),
+        "owned_routes": owned_routes or [],
     }
     atomic_write(APPLIED_STATE_PATH, json.dumps(payload, indent=2) + "\n", mode=0o600)
 
@@ -233,27 +237,16 @@ def reject_raw_and_restore(raw: str, reason: str) -> Path:
     return path
 
 
-def _old_plan() -> list[RouteEntry]:
-    routing = _state().get("routing", [])
-    return deserialize_plan(routing) if isinstance(routing, list) else []
-
-
-def _previous_owned_plan() -> list[RouteEntry]:
-    state = _state()
-    try:
-        owner_id = load_owner_id()
-    except OwnershipError:
-        return []
-    if state.get("owner_id") != owner_id:
-        return []
-    routing = state.get("routing", [])
-    return deserialize_plan(routing) if isinstance(routing, list) else []
+def _routing_state() -> tuple[list[RouteEntry], list[dict[str, object]] | None]:
+    return saved_routing_state()
 
 
 def _restore_old(
     old_document: Document | None,
     old_plan: list[RouteEntry],
     failed_plan: list[RouteEntry] | None = None,
+    old_owned_routes: list[dict[str, object]] | None = None,
+    failed_owned_routes: list[dict[str, object]] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if old_document is None:
@@ -268,7 +261,11 @@ def _restore_old(
     except Exception as error:
         errors.append(f"restore authentication gateway: {error}")
     try:
-        apply_plan(old_plan, previous_plan=failed_plan)
+        apply_plan(
+            old_plan,
+            legacy_plan=failed_plan,
+            owned_routes=failed_owned_routes,
+        )
     except Exception as error:
         errors.append(f"restore policy routing: {error}")
     try:
@@ -290,10 +287,9 @@ def commit(
     expected_config_text: str | None = None,
 ) -> list[str]:
     old_document = parse_file(LAST_GOOD_PATH) if LAST_GOOD_PATH.exists() else None
-    old_plan = _old_plan()
-    previous_owned_plan = _previous_owned_plan()
+    old_plan, old_owned_routes = _routing_state()
     try:
-        prepared = prepare(document, previous_plan=previous_owned_plan)
+        prepared = prepare(document, previous_plan=old_plan)
         _ensure_forwarding_if_needed(document)
     except Exception as error:
         rejected = _save_rejected(document, str(error).replace("\n", "; "))
@@ -327,7 +323,11 @@ def commit(
         atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
 
         _restart_auth()
-        apply_plan(prepared.plan, previous_plan=old_plan)
+        created_routes = apply_plan(
+            prepared.plan,
+            legacy_plan=old_plan,
+            owned_routes=old_owned_routes,
+        )
         apply_nft(prepared.nft_path)
         errors = verify_runtime(document, prepared.plan)
         if errors:
@@ -336,13 +336,24 @@ def commit(
         atomic_write(LAST_GOOD_PATH, document.render(), mode=0o600)
         atomic_write(LAST_GOOD_NFT_PATH, prepared.nft_text, mode=0o600)
         atomic_write(GENERATED_NFT_PATH, prepared.nft_text)
-        _write_state(document, prepared.plan, prepared.owner_id)
+        _write_state(
+            document,
+            prepared.plan,
+            prepared.owner_id,
+            created_routes if isinstance(created_routes, list) else [],
+        )
         _backup_successful(old_document)
         TRANSACTION_PATH.unlink(missing_ok=True)
         return prepared.validation.warnings
     except Exception as error:
         rejected = _save_rejected(document, str(error).replace("\n", "; "))
-        rollback_errors = _restore_old(old_document, old_plan, prepared.plan)
+        rollback_errors = _restore_old(
+            old_document,
+            old_plan,
+            prepared.plan,
+            old_owned_routes,
+            created_routes if "created_routes" in locals() else [],
+        )
         if not rollback_errors:
             TRANSACTION_PATH.unlink(missing_ok=True)
         detail = f"apply failed: {error}\nrejected candidate: {rejected}"
@@ -360,15 +371,7 @@ def reconcile_last_good() -> str:
         raise ApplyError("no last-good configuration is available")
     document = parse_file(LAST_GOOD_PATH)
     state = _state()
-    try:
-        owner_id = load_owner_id()
-    except OwnershipError as error:
-        raise ApplyError(str(error)) from error
-    saved_plan = (
-        deserialize_plan(state.get("routing", []))
-        if state.get("owner_id") == owner_id and isinstance(state.get("routing"), list)
-        else []
-    )
+    saved_plan, saved_owned_routes = _routing_state()
     if state.get("digest") == document.digest and not verify_runtime(document, saved_plan):
         return document.digest
     prepared = prepare(document, previous_plan=saved_plan)
@@ -376,14 +379,23 @@ def reconcile_last_good() -> str:
         _ensure_forwarding_if_needed(document)
         atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o600)
         _restart_auth()
-        apply_plan(prepared.plan, previous_plan=saved_plan)
+        created_routes = apply_plan(
+            prepared.plan,
+            legacy_plan=saved_plan,
+            owned_routes=saved_owned_routes,
+        )
         apply_nft(prepared.nft_path)
         errors = verify_runtime(document, prepared.plan)
         if errors:
             raise ApplyError("reconcile verification failed:\n" + "\n".join(errors))
         atomic_write(LAST_GOOD_NFT_PATH, prepared.nft_text, mode=0o600)
         atomic_write(GENERATED_NFT_PATH, prepared.nft_text)
-        _write_state(document, prepared.plan, prepared.owner_id)
+        _write_state(
+            document,
+            prepared.plan,
+            prepared.owner_id,
+            created_routes if isinstance(created_routes, list) else [],
+        )
         TRANSACTION_PATH.unlink(missing_ok=True)
         return document.digest
     finally:

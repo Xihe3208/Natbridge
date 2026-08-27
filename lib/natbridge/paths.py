@@ -28,3 +28,9 @@ MARK_MASK = 0xFFFFFFFF
 ROUTE_TABLE_BASE = 20100
 RULE_PRIORITY_BASE = 12000
 MAX_INTERFACES = 100
+
+# Linux policy routing has no human-readable owner field.  Reserve a numeric
+# route/rule protocol for objects created by NATBridge so cleanup can identify
+# individual objects without flushing a shared table.  This value is kept in
+# the private/custom part of the iproute2 protocol namespace.
+ROUTING_PROTOCOL = 201

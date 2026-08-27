@@ -16,7 +16,7 @@ from .paths import (
     RUN_DIR,
     STATE_DIR,
 )
-from .routing import cleanup_owned
+from .routing import cleanup_owned, saved_routing_state
 from .system import run
 
 
@@ -109,7 +109,8 @@ def cleanup_network() -> list[str]:
     except Exception as error:
         errors.append(f"remove NATBridge nftables table: {error}")
     try:
-        cleanup_owned()
+        legacy_plan, legacy_routes = saved_routing_state()
+        cleanup_owned(legacy_plan=legacy_plan, owned_routes=legacy_routes)
     except Exception as error:
         errors.append(f"remove NATBridge policy routing: {error}")
     return errors

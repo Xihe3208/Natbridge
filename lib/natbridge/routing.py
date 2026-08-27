@@ -3,12 +3,21 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import secrets
+from typing import Any
 
 from .model import expand_rule
-from .parser import Document
 from .ownership import OwnershipError, load_owner_id
-from .paths import APPLIED_STATE_PATH, MARK_BASE, MARK_MASK, MAX_INTERFACES, ROUTE_TABLE_BASE, RULE_PRIORITY_BASE
-from .system import InterfaceAddress, run
+from .parser import Document
+from .paths import (
+    APPLIED_STATE_PATH,
+    MARK_BASE,
+    MARK_MASK,
+    MAX_INTERFACES,
+    ROUTE_TABLE_BASE,
+    ROUTING_PROTOCOL,
+    RULE_PRIORITY_BASE,
+)
+from .system import CommandError, InterfaceAddress, run
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +125,7 @@ def build_plan(
 
 def _prevalidate_reserved_slots(previous_plan: list[RouteEntry] | None = None) -> None:
     result = run(["/usr/sbin/ip", "-j", "rule", "show"])
-    rules = json.loads(result.stdout)
+    rules = _json_list(result.stdout)
     previous_by_priority = {
         entry.priority: (entry.mark, entry.table)
         for entry in (previous_plan or [])
@@ -132,67 +141,92 @@ def _prevalidate_reserved_slots(previous_plan: list[RouteEntry] | None = None) -
         expected_table = str(expected[1]) if expected else expected_table
         if str(rule.get("table")) != expected_table or rule.get("fwmark") != expected_mark:
             raise ValueError(f"policy rule priority {priority} is already used by another owner")
+        protocol = rule.get("protocol")
+        if protocol is not None and str(protocol) != str(ROUTING_PROTOCOL):
+            raise ValueError(f"policy rule priority {priority} is already used by another owner")
 
 
 def marks(plan: list[RouteEntry]) -> dict[str, int]:
     return {entry.interface: entry.mark for entry in plan}
 
 
-def _saved_plan() -> list[RouteEntry] | None:
+def cleanup_owned(
+    *,
+    legacy_plan: list[RouteEntry] | None = None,
+    owned_routes: list[dict[str, object]] | None = None,
+) -> None:
+    """Delete only individually identified NATBridge policy objects.
+
+    New objects carry ``ROUTING_PROTOCOL`` in both the route and rule kernel
+    records.  A legacy plan/routes argument is used during migration for
+    state written before protocol ownership was introduced; those objects are
+    deleted only when the saved state and the current route/rule match
+    exactly.  In particular, this function never flushes a whole route table.
+    """
+    rules = _rules()
+    # Rules have no route snapshot, so retain the per-installation plan in
+    # applied.json and require both that dynamic mark and our protocol tag.
+    for rule in rules:
+        if legacy_plan and _is_owned_rule(rule, legacy_plan):
+            _delete_owned_rule(rule)
+
+    # A plan without an ownership snapshot is from the pre-protocol format.
+    # Once the snapshot exists, an unmarked rule is no longer identifiable as
+    # NATBridge-owned and must be left alone.
+    if legacy_plan and owned_routes is None:
+        for rule in rules:
+            if _matches_legacy_rule(rule, legacy_plan):
+                _delete_legacy_rule(rule)
+
+    routes = _all_routes()
+    # Routes are removed only when they exactly match the snapshot written at
+    # creation time.  The protocol is an extra kernel-visible discriminator;
+    # neither a table number nor a route destination alone establishes owner.
+    if owned_routes is not None:
+        for route in routes:
+            if (
+                _is_owned_route(route)
+                and any(_route_matches(route, saved) for saved in owned_routes)
+            ):
+                _delete_route(route, protocol=ROUTING_PROTOCOL)
+
+    if legacy_plan and owned_routes is None:
+        _cleanup_legacy_routes(legacy_plan, routes)
+
+
+def saved_routing_state() -> tuple[list[RouteEntry], list[dict[str, object]] | None]:
+    """Read persisted routing ownership, tolerating pre-ownership state."""
     try:
-        state = json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
-        owner_id = load_owner_id()
-    except (FileNotFoundError, json.JSONDecodeError, OSError, OwnershipError):
-        return None
-    if state.get("owner_id") != owner_id or not isinstance(state.get("routing"), list):
-        return None
-    try:
-        return deserialize_plan(state["routing"])
-    except (TypeError, KeyError):
-        return None
+        payload = json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return [], None
+    if not isinstance(payload, dict):
+        return [], None
+    # New state is bound to the same installation identity as nftables and
+    # conntrack.  A pre-identity state remains available only for the narrow
+    # legacy migration path below.
+    if "owner_id" in payload:
+        try:
+            if payload["owner_id"] != load_owner_id():
+                return [], []
+        except OwnershipError:
+            return [], []
+    routing = payload.get("routing", [])
+    plan = deserialize_plan(routing) if isinstance(routing, list) else []
+    owned_routes = payload.get("owned_routes")
+    if not isinstance(owned_routes, list):
+        return plan, None
+    return plan, [route for route in owned_routes if isinstance(route, dict)]
 
 
-def cleanup_owned(plan: list[RouteEntry] | None = None) -> None:
-    entries = plan
-    if entries is None:
-        entries = _saved_plan()
-    if entries is None:
-        # Compatibility path for installations created before dynamic mark
-        # ownership existed. It is used only when no owner-bound plan exists.
-        entries = [
-            RouteEntry(
-                interface="",
-                mark=MARK_BASE + index,
-                table=ROUTE_TABLE_BASE + index,
-                priority=RULE_PRIORITY_BASE + index,
-                gateway=None,
-            )
-            for index in range(MAX_INTERFACES)
-        ]
-    for entry in entries:
-        while run(
-            [
-                "/usr/sbin/ip",
-                "rule",
-                "del",
-                "pref",
-                str(entry.priority),
-                "fwmark",
-                f"{hex(entry.mark)}/0xffffffff",
-                "lookup",
-                str(entry.table),
-            ],
-            check=False,
-        ).returncode == 0:
-            pass
-        run(
-            ["/usr/sbin/ip", "route", "flush", "table", str(entry.table)],
-            check=False,
-        )
-
-
-def apply_plan(plan: list[RouteEntry], previous_plan: list[RouteEntry] | None = None) -> None:
-    cleanup_owned(previous_plan)
+def apply_plan(
+    plan: list[RouteEntry],
+    *,
+    legacy_plan: list[RouteEntry] | None = None,
+    owned_routes: list[dict[str, object]] | None = None,
+) -> list[dict[str, object]]:
+    cleanup_owned(legacy_plan=legacy_plan, owned_routes=owned_routes)
+    created_routes: list[dict[str, object]] = []
     try:
         main_routes = _main_routes()
         for entry in plan:
@@ -203,7 +237,9 @@ def apply_plan(plan: list[RouteEntry], previous_plan: list[RouteEntry] | None = 
             for route in main_routes:
                 if route.get("dst") == "default" or not route.get("dev"):
                     continue
-                run(_route_command(route, entry.table))
+                desired = _desired_route(route, entry.table)
+                if _ensure_route(desired):
+                    created_routes.append(desired)
             onlink = entry.onlink or any(
                 route.get("dst") == "default"
                 and route.get("dev") == entry.interface
@@ -211,13 +247,33 @@ def apply_plan(plan: list[RouteEntry], previous_plan: list[RouteEntry] | None = 
                 and "onlink" in route.get("flags", [])
                 for route in main_routes
             )
-            command = ["/usr/sbin/ip", "route", "replace", "default"]
+            command = ["/usr/sbin/ip", "route", "add", "default"]
             if entry.gateway:
                 command.extend(["via", entry.gateway])
                 if onlink:
                     command.append("onlink")
-            command.extend(["dev", entry.interface, "table", str(entry.table)])
-            run(command)
+            command.extend(
+                [
+                    "dev",
+                    entry.interface,
+                    "table",
+                    str(entry.table),
+                    "proto",
+                    str(ROUTING_PROTOCOL),
+                ]
+            )
+            desired = {
+                "dst": "default",
+                "dev": entry.interface,
+                "table": str(entry.table),
+                "protocol": str(ROUTING_PROTOCOL),
+            }
+            if entry.gateway:
+                desired["gateway"] = entry.gateway
+            if onlink:
+                desired["flags"] = ["onlink"]
+            if _ensure_route(desired, command=command):
+                created_routes.append(desired)
             run(
                 [
                     "/usr/sbin/ip",
@@ -229,22 +285,46 @@ def apply_plan(plan: list[RouteEntry], previous_plan: list[RouteEntry] | None = 
                     f"{hex(entry.mark)}/0xffffffff",
                     "lookup",
                     str(entry.table),
+                    "protocol",
+                    str(ROUTING_PROTOCOL),
                 ]
             )
+        if not created_routes:
+            return []
+        actual_routes = _all_routes()
+        return [
+            route
+            for desired in created_routes
+            for route in actual_routes
+            if _is_owned_route(route) and _route_matches(route, desired)
+        ]
     except Exception:
-        cleanup_owned(plan)
+        cleanup_owned(legacy_plan=plan, owned_routes=created_routes)
         raise
 
 
 def _main_routes() -> list[dict[str, object]]:
     result = run(["/usr/sbin/ip", "-j", "-4", "route", "show", "table", "main"])
-    parsed = json.loads(result.stdout)
-    return [route for route in parsed if isinstance(route, dict)]
+    return _json_list(result.stdout)
 
 
 def _route_command(route: dict[str, object], table: int) -> list[str]:
+    return _route_command_for("replace", route, table, protocol=None)
+
+
+def _route_command_for(
+    operation: str,
+    route: dict[str, object],
+    table: int,
+    *,
+    protocol: object | None,
+) -> list[str]:
     destination = str(route.get("dst", "default"))
-    command = ["/usr/sbin/ip", "route", "replace", destination]
+    command = ["/usr/sbin/ip", "route", operation]
+    route_type = route.get("type")
+    if route_type and route_type != "unicast":
+        command.append(str(route_type))
+    command.append(destination)
     gateway = route.get("gateway")
     if gateway:
         command.extend(["via", str(gateway)])
@@ -263,13 +343,47 @@ def _route_command(route: dict[str, object], table: int) -> list[str]:
     if metric is not None:
         command.extend(["metric", str(metric)])
     command.extend(["table", str(table)])
+    if protocol is not None:
+        command.extend(["proto", str(protocol)])
     return command
+
+
+def _desired_route(route: dict[str, object], table: int) -> dict[str, object]:
+    desired = dict(route)
+    desired["table"] = str(table)
+    desired["protocol"] = str(ROUTING_PROTOCOL)
+    return desired
+
+
+def _ensure_route(
+    desired: dict[str, object],
+    *,
+    command: list[str] | None = None,
+) -> bool:
+    """Ensure one route exists without replacing a third-party route.
+
+    Returns whether NATBridge created the route.  An exact route with another
+    protocol is external state and is deliberately left untouched.  A route
+    with the same destination/metric but different attributes is a hard
+    conflict: ``ip route replace`` would otherwise destroy its owner.
+    """
+    table = int(str(desired.get("table")))
+    existing = _table_routes(table)
+    same_key = [route for route in existing if _route_key(route) == _route_key(desired)]
+    if same_key:
+        if any(_route_semantically_matches(route, desired) for route in same_key):
+            return False
+        raise CommandError(
+            f"policy route conflict in table {table} for {desired.get('dst', 'default')}"
+        )
+    run(command or _route_command_for("add", desired, table, protocol=ROUTING_PROTOCOL))
+    return True
 
 
 def verify_plan(plan: list[RouteEntry]) -> list[str]:
     errors: list[str] = []
-    rules = json.loads(run(["/usr/sbin/ip", "-j", "rule", "show"]).stdout)
-    routes = json.loads(run(["/usr/sbin/ip", "-j", "route", "show", "table", "all"]).stdout)
+    rules = _json_list(run(["/usr/sbin/ip", "-j", "rule", "show"]).stdout)
+    routes = _json_list(run(["/usr/sbin/ip", "-j", "route", "show", "table", "all"]).stdout)
     for entry in plan:
         matching_rule = next(
             (
@@ -278,6 +392,7 @@ def verify_plan(plan: list[RouteEntry]) -> list[str]:
                 if rule.get("priority") == entry.priority
                 and str(rule.get("table")) == str(entry.table)
                 and rule.get("fwmark") == hex(entry.mark)
+                and str(rule.get("protocol")) == str(ROUTING_PROTOCOL)
             ),
             None,
         )
@@ -291,12 +406,177 @@ def verify_plan(plan: list[RouteEntry]) -> list[str]:
                 and str(route.get("table")) == str(entry.table)
                 and route.get("dev") == entry.interface
                 and route.get("gateway") == entry.gateway
+                and str(route.get("protocol")) == str(ROUTING_PROTOCOL)
             ),
             None,
         )
         if matching_route is None:
             errors.append(f"policy route missing for {entry.interface}")
     return errors
+
+
+def _rules() -> list[dict[str, object]]:
+    result = run(["/usr/sbin/ip", "-j", "rule", "show"])
+    return _json_list(result.stdout)
+
+
+def _table_routes(table: int) -> list[dict[str, object]]:
+    result = run(["/usr/sbin/ip", "-j", "-4", "route", "show", "table", str(table)])
+    return _json_list(result.stdout)
+
+
+def _all_routes() -> list[dict[str, object]]:
+    result = run(["/usr/sbin/ip", "-j", "-4", "route", "show", "table", "all"])
+    return _json_list(result.stdout)
+
+
+def _is_owned_route(route: dict[str, object]) -> bool:
+    table = route.get("table")
+    return (
+        ROUTE_TABLE_BASE <= _as_int(table, -1) < ROUTE_TABLE_BASE + MAX_INTERFACES
+        and str(route.get("protocol")) == str(ROUTING_PROTOCOL)
+    )
+
+
+def _is_owned_rule(rule: dict[str, object], plan: list[RouteEntry]) -> bool:
+    """Match a protocol-tagged rule against this installation's dynamic marks."""
+    if str(rule.get("protocol")) != str(ROUTING_PROTOCOL):
+        return False
+    return any(
+        rule.get("priority") == entry.priority
+        and str(rule.get("table")) == str(entry.table)
+        and str(rule.get("fwmark")) == hex(entry.mark)
+        for entry in plan
+    )
+
+
+def _matches_legacy_rule(rule: dict[str, object], plan: list[RouteEntry]) -> bool:
+    if rule.get("protocol") is not None:
+        return False
+    return any(
+        rule.get("priority") == entry.priority
+        and str(rule.get("table")) == str(entry.table)
+        and rule.get("fwmark") == hex(entry.mark)
+        for entry in plan
+    )
+
+
+def _delete_owned_rule(rule: dict[str, object]) -> None:
+    run(
+        [
+            "/usr/sbin/ip",
+            "rule",
+            "del",
+            "pref",
+            str(rule["priority"]),
+            "fwmark",
+            f"{rule['fwmark']}/0xffffffff",
+            "lookup",
+            str(rule["table"]),
+            "protocol",
+            str(ROUTING_PROTOCOL),
+        ]
+    )
+
+
+def _delete_legacy_rule(rule: dict[str, object]) -> None:
+    run(
+        [
+            "/usr/sbin/ip",
+            "rule",
+            "del",
+            "pref",
+            str(rule["priority"]),
+            "fwmark",
+            f"{rule['fwmark']}/0xffffffff",
+            "lookup",
+            str(rule["table"]),
+        ],
+        check=False,
+    )
+
+
+def _delete_route(route: dict[str, object], *, protocol: object | None) -> None:
+    table = _as_int(route.get("table"), -1)
+    if table < 0:
+        return
+    run(_route_command_for("del", route, table, protocol=protocol), check=False)
+
+
+def _cleanup_legacy_routes(plan: list[RouteEntry], current_routes: list[dict[str, object]]) -> None:
+    """Best-effort migration for pre-protocol state without a route snapshot.
+
+    Only exact routes NATBridge could have generated from the current main
+    table are considered.  Unrelated routes in the reserved table are never
+    selected, and no table-wide operation is used.
+    """
+    main_routes = _main_routes()
+    for entry in plan:
+        expected = [
+            _desired_route(route, entry.table)
+            for route in main_routes
+            if route.get("dst") != "default" and route.get("dev")
+        ]
+        expected.append(
+            {
+                "dst": "default",
+                "dev": entry.interface,
+                "gateway": entry.gateway,
+                "table": str(entry.table),
+            }
+        )
+        for route in current_routes:
+            if _as_int(route.get("table"), -1) != entry.table or _is_owned_route(route):
+                continue
+            if any(_route_semantically_matches(route, candidate) for candidate in expected):
+                _delete_route(route, protocol=route.get("protocol"))
+
+
+def _route_key(route: dict[str, object]) -> tuple[object, ...]:
+    return (
+        route.get("type", "unicast"),
+        route.get("dst", "default"),
+        route.get("tos"),
+        route.get("metric"),
+    )
+
+
+def _route_semantically_matches(left: dict[str, object], right: dict[str, object]) -> bool:
+    return all(
+        _normal_route_value(left, field) == _normal_route_value(right, field)
+        for field in ("type", "dst", "tos", "metric", "gateway", "dev", "prefsrc", "scope", "flags")
+    )
+
+
+def _route_matches(left: dict[str, object], right: dict[str, object]) -> bool:
+    return _route_semantically_matches(left, right) and (
+        str(left.get("table")) == str(right.get("table"))
+    )
+
+
+def _normal_route_value(route: dict[str, object], field: str) -> object:
+    value = route.get(field)
+    if field == "type" and value is None:
+        return "unicast"
+    if field == "dst" and value is None:
+        return "default"
+    if field == "flags":
+        return tuple(sorted(value or []))
+    return value
+
+
+def _as_int(value: Any, default: int) -> int:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _json_list(text: str) -> list[dict[str, object]]:
+    if not text.strip():
+        return []
+    parsed = json.loads(text)
+    return [item for item in parsed if isinstance(item, dict)]
 
 
 def serialize_plan(plan: list[RouteEntry]) -> list[dict[str, object]]:

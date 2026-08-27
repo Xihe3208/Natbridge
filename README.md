@@ -107,15 +107,17 @@ nat uninstall
 
 ## nftables 与策略路由
 
-只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。NATBridge 拥有带有
-安装级随机 owner identity 的 `table ip natbridge`、动态分配且持久化的 conntrack
-mark、策略规则优先级和路由表范围。每个 DNAT conntrack 同时写入安装级 conntrack
-label；清理只按这个 label 识别 NATBridge 自己的连接，不会因为 mark 数值落在某个
-固定范围内就删除状态。策略规则优先级 `12000`--`12099`、路由表 `20100`--`20199`
-仍为 NATBridge 专用范围。卸载只删除通过 table comment owner identity 验证的
-nftables table、精确匹配这些 priority/table 的 policy rule，并清理专用 route table；
-不会使用全局
-`nft flush ruleset`、`ip rule flush` 或清空其他 route table。
+只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。`table ip natbridge`
+带有安装级随机 owner identity，conntrack mark 也为动态分配并持久化；每个 DNAT
+连接额外写入安装级 conntrack label，因此清理不会按固定 mark 范围删除连接。
+
+策略规则优先级 `12000`--`12099`、路由表 `20100`--`20199` 是 NATBridge 的保留
+槽位。NATBridge 创建的 policy rule 和 route 使用 `protocol 201`，并在
+`applied.json` 保存该安装实际创建的 route 快照及动态 mark 计划。reload、rollback、
+reconcile、服务清理和卸载只删除同时匹配这些 ownership 信息的对象；迁移旧状态时
+也只删除能与旧计划精确匹配的对象。不会清空 route table、替换或删除第三方 route；
+发生同 destination/metric 的属性冲突时部署会明确失败并保留第三方资源。也不会使用
+全局 `nft flush ruleset` 或 `ip rule flush`。
 
 成功部署的 nftables 派生文件保存在 `/var/lib/natbridge/generated/nftables.nft`，不得手工编辑。使用 `nat check` 检查漂移，使用 `nat reload` 显式部署。
 

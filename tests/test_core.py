@@ -11,8 +11,9 @@ from natbridge.cli import _compress_ports, _rule_from_text, _split_selectors, _s
 from natbridge.io import atomic_write, locked
 from natbridge.nft import generate_nft, runtime_rule_errors
 from natbridge.parser import ConfigError, parse_text
-from natbridge.routing import RouteEntry, apply_plan, build_plan, marks
-from natbridge.system import InterfaceAddress, ensure_ipv4_forwarding, ipv4_interfaces, validate_ip_text
+from natbridge.paths import ROUTING_PROTOCOL
+from natbridge.routing import RouteEntry, apply_plan, build_plan, cleanup_owned, marks
+from natbridge.system import CommandError, InterfaceAddress, ensure_ipv4_forwarding, ipv4_interfaces, validate_ip_text
 from natbridge.auth.config import load_gateway_configs
 from natbridge.validate import validate_document
 
@@ -302,10 +303,12 @@ class RoutingTests(unittest.TestCase):
             calls.append(argv)
             if argv[1:3] == ["rule", "del"]:
                 return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
-            if argv[1:4] == ["route", "flush", "table"]:
-                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             if argv[1:7] == ["-j", "-4", "route", "show", "table", "main"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(main_routes), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "all"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "20100"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
         plan = [RouteEntry("ens18", 0x4E00, 20100, 12000, "192.168.1.1", True)]
@@ -313,18 +316,143 @@ class RoutingTests(unittest.TestCase):
             apply_plan(plan)
         self.assertIn(
             [
-                "/usr/sbin/ip", "route", "replace", "10.20.30.0/24", "dev", "ens19",
+                "/usr/sbin/ip", "route", "add", "10.20.30.0/24", "dev", "ens19",
                 "src", "10.20.30.40", "scope", "link", "table", "20100",
+                "proto", str(ROUTING_PROTOCOL),
             ],
             calls,
         )
         self.assertIn(
             [
-                "/usr/sbin/ip", "route", "replace", "default", "via", "192.168.1.1",
-                "onlink", "dev", "ens18", "table", "20100",
+                "/usr/sbin/ip", "route", "add", "default", "via", "192.168.1.1",
+                "onlink", "dev", "ens18", "table", "20100", "proto", str(ROUTING_PROTOCOL),
             ],
             calls,
         )
+
+    def test_cleanup_deletes_owned_objects_without_flushing_reserved_table(self) -> None:
+        calls: list[list[str]] = []
+        routes = [
+            {
+                "dst": "10.20.30.0/24",
+                "dev": "ens19",
+                "table": "20100",
+                "protocol": str(ROUTING_PROTOCOL),
+                "scope": "link",
+            },
+            {
+                "dst": "198.51.100.0/24",
+                "dev": "ens18",
+                "table": "20100",
+                "protocol": "static",
+                "scope": "link",
+            },
+        ]
+        rules = [
+            {
+                "priority": 12000,
+                "fwmark": "0x4e00",
+                "table": "20100",
+                "protocol": str(ROUTING_PROTOCOL),
+            }
+        ]
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:4] == ["-j", "rule", "show"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rules), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "all"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(routes), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch("natbridge.routing.run", side_effect=fake_run):
+            cleanup_owned()
+
+        self.assertFalse(any(call[1:4] == ["route", "flush", "table"] for call in calls))
+        self.assertIn(
+            [
+                "/usr/sbin/ip", "route", "del", "10.20.30.0/24", "dev", "ens19",
+                "scope", "link", "table", "20100", "proto", str(ROUTING_PROTOCOL),
+            ],
+            calls,
+        )
+        self.assertNotIn(
+            [
+                "/usr/sbin/ip", "route", "del", "198.51.100.0/24", "dev", "ens18",
+                "scope", "link", "table", "20100", "proto", "static",
+            ],
+            calls,
+        )
+        self.assertIn(
+            [
+                "/usr/sbin/ip", "rule", "del", "pref", "12000", "fwmark",
+                "0x4e00/0xffffffff", "lookup", "20100", "protocol", str(ROUTING_PROTOCOL),
+            ],
+            calls,
+        )
+
+    def test_apply_plan_preserves_third_party_route_in_shared_table(self) -> None:
+        calls: list[list[str]] = []
+        third_party = {
+            "dst": "198.51.100.0/24",
+            "dev": "ens18",
+            "table": "20100",
+            "protocol": "static",
+            "scope": "link",
+        }
+        main_routes = [
+            {"dst": "192.168.1.0/24", "dev": "ens18", "scope": "link", "prefsrc": "192.168.1.99"},
+            {"dst": "default", "gateway": "192.168.1.1", "dev": "ens18", "flags": ["onlink"]},
+        ]
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:4] == ["-j", "rule", "show"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "main"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(main_routes), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "all"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([third_party]), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "20100"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([third_party]), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch("natbridge.routing.run", side_effect=fake_run):
+            apply_plan([RouteEntry("ens18", 0x4E00, 20100, 12000, "192.168.1.1", True)])
+
+        self.assertFalse(any(call[1:3] == ["route", "replace"] for call in calls))
+        self.assertTrue(any(call[1:3] == ["route", "add"] for call in calls))
+
+    def test_apply_plan_rejects_conflicting_third_party_destination(self) -> None:
+        calls: list[list[str]] = []
+        third_party_default = {
+            "dst": "default",
+            "dev": "ens18",
+            "gateway": "192.168.1.254",
+            "table": "20100",
+            "protocol": "static",
+            "flags": ["onlink"],
+        }
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:4] == ["-j", "rule", "show"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "main"]:
+                main = [{"dst": "default", "gateway": "192.168.1.1", "dev": "ens18", "flags": ["onlink"]}]
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(main), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "all"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([third_party_default]), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "20100"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([third_party_default]), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch("natbridge.routing.run", side_effect=fake_run):
+            with self.assertRaisesRegex(CommandError, "policy route conflict"):
+                apply_plan([RouteEntry("ens18", 0x4E00, 20100, 12000, "192.168.1.1", True)])
+
+        self.assertFalse(any(call[1:3] == ["route", "replace"] for call in calls))
+        self.assertFalse(any(call[1:3] == ["route", "add"] for call in calls))
 
 
 class AtomicWriteTests(unittest.TestCase):
