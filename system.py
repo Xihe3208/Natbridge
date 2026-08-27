@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import ipaddress
+import json
+import subprocess
+
+
+class CommandError(RuntimeError):
+    pass
+
+
+def run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(argv, input=input_text, text=True, capture_output=True)
+    if check and result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise CommandError(f"{' '.join(argv)}: {detail}")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class InterfaceAddress:
+    interface: str
+    address: str
+    prefixlen: int
+    up: bool
+
+
+def ipv4_interfaces() -> dict[str, InterfaceAddress]:
+    result = run(["/usr/sbin/ip", "-j", "-4", "address", "show"])
+    output: dict[str, InterfaceAddress] = {}
+    for interface in json.loads(result.stdout):
+        up = "UP" in interface.get("flags", [])
+        for address in interface.get("addr_info", []):
+            if address.get("family") != "inet":
+                continue
+            local = address.get("local")
+            if local:
+                output[local] = InterfaceAddress(
+                    interface=interface["ifname"],
+                    address=local,
+                    prefixlen=int(address["prefixlen"]),
+                    up=up,
+                )
+    return output
+
+
+def validate_ip_text(value: str, *, public: bool) -> str | None:
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        return "must be a valid IPv4 address"
+    if address.is_unspecified or address.is_multicast or address.is_loopback or address.is_reserved:
+        return "cannot be unspecified, multicast, loopback, or reserved"
+    if address.is_link_local:
+        return "cannot be link-local"
+    if public and address.is_private:
+        return "public address cannot be private"
+    return None

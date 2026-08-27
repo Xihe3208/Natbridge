@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import http.client
+import json
+from pathlib import Path
+
+from .io import atomic_write, stage_file
+from .nft import actual_digest, apply_nft, check_nft, generate_nft, remove_managed_table
+from .parser import Document, parse_file
+from .paths import (
+    ACTIVE_CONFIG_PATH,
+    APPLIED_STATE_PATH,
+    BACKUP_DIR,
+    CONFIG_PATH,
+    GENERATED_NFT_PATH,
+    LAST_GOOD_NFT_PATH,
+    LAST_GOOD_PATH,
+    REJECTED_DIR,
+    TRANSACTION_PATH,
+)
+from .routing import (
+    RouteEntry,
+    apply_plan,
+    build_plan,
+    deserialize_plan,
+    marks,
+    serialize_plan,
+    verify_plan,
+)
+from .system import run
+from .validate import ValidationReport, validate_document
+
+
+class ApplyError(RuntimeError):
+    pass
+
+
+@dataclass(slots=True)
+class Prepared:
+    document: Document
+    validation: ValidationReport
+    plan: list[RouteEntry]
+    nft_text: str
+    nft_path: Path
+
+
+def prepare(document: Document) -> Prepared:
+    validation = validate_document(document, require_interfaces=True)
+    if not validation.ok:
+        raise ApplyError("validation failed:\n" + "\n".join(validation.errors))
+    _prevalidate_auth_listeners(document)
+    plan = build_plan(document, validation.interfaces)
+    nft_text = generate_nft(document, marks(plan), validation.interfaces)
+    nft_path = stage_file(Path("/run/nat-forward"), "candidate.nft", nft_text)
+    try:
+        check_nft(nft_path)
+    except Exception:
+        nft_path.unlink(missing_ok=True)
+        raise
+    return Prepared(document, validation, plan, nft_text, nft_path)
+
+
+def _prevalidate_auth_listeners(document: Document) -> None:
+    protected = {(rule.public_ip, rule.public_port) for rule in document.rules if rule.password}
+    if not protected:
+        return
+    pid_result = run(
+        ["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", "nofrp0-auth-gateway.service"],
+        check=False,
+    )
+    current_pid = pid_result.stdout.strip()
+    sockets = run(["/usr/sbin/ss", "-H", "-ltnp"]).stdout.splitlines()
+    conflicts: list[str] = []
+    for line in sockets:
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        local = fields[3]
+        try:
+            address, port_text = local.rsplit(":", 1)
+            port = int(port_text)
+        except ValueError:
+            continue
+        address = address.strip("[]")
+        process = " ".join(fields[5:])
+        owned_by_current_auth = current_pid and f"pid={current_pid}," in process
+        for public_ip, public_port in protected:
+            wildcard = address in {"0.0.0.0", "::", "*"}
+            if port == public_port and (address == public_ip or wildcard) and not owned_by_current_auth:
+                conflicts.append(f"{public_ip}:{public_port} is already listened on by {process or 'another process'}")
+    if conflicts:
+        raise ApplyError("authentication listener preflight failed:\n" + "\n".join(conflicts))
+
+
+def _state() -> dict[str, object]:
+    try:
+        return json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _write_state(document: Document, plan: list[RouteEntry]) -> None:
+    payload = {
+        "digest": document.digest,
+        "applied_at": datetime.now(timezone.utc).isoformat(),
+        "routing": serialize_plan(plan),
+    }
+    atomic_write(APPLIED_STATE_PATH, json.dumps(payload, indent=2) + "\n", mode=0o600)
+
+
+def _restart_auth() -> None:
+    run(["/usr/bin/systemctl", "restart", "nofrp0-auth-gateway.service"])
+    active = run(
+        ["/usr/bin/systemctl", "is-active", "nofrp0-auth-gateway.service"],
+        check=False,
+    )
+    if active.stdout.strip() != "active":
+        raise ApplyError("authentication gateway did not become active")
+
+
+def _verify_auth(document: Document) -> list[str]:
+    errors: list[str] = []
+    for rule in document.rules:
+        if not rule.password:
+            continue
+        connection: http.client.HTTPConnection | None = None
+        try:
+            connection = http.client.HTTPConnection(rule.public_ip, rule.public_port, timeout=2)
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            response.read()
+            if response.status != 401:
+                errors.append(f"{rule.key_text}: expected auth HTTP 401, got {response.status}")
+        except OSError as error:
+            errors.append(f"{rule.key_text}: auth listener unavailable: {error}")
+        finally:
+            if connection is not None:
+                connection.close()
+    return errors
+
+
+def verify_runtime(document: Document, plan: list[RouteEntry]) -> list[str]:
+    errors: list[str] = []
+    if actual_digest() != document.digest:
+        errors.append("managed nftables table does not match the applied configuration")
+    errors.extend(verify_plan(plan))
+    errors.extend(_verify_auth(document))
+    return errors
+
+
+def _backup_successful(document: Document | None) -> Path | None:
+    if document is None:
+        return None
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    existing = sorted(BACKUP_DIR.glob("rules.conf.*"), key=lambda item: item.stat().st_mtime)
+    if existing:
+        try:
+            if parse_file(existing[-1]).digest == document.digest:
+                return
+        except Exception:
+            pass
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    target = BACKUP_DIR / f"rules.conf.{stamp}.{document.digest[:8]}"
+    atomic_write(target, document.render(), mode=0o600)
+    existing = sorted(BACKUP_DIR.glob("rules.conf.*"), key=lambda item: item.stat().st_mtime)
+    for old in existing[:-5]:
+        old.unlink()
+    return target
+
+
+def _save_rejected(document: Document, reason: str) -> Path:
+    REJECTED_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = REJECTED_DIR / f"rules.conf.{stamp}.{document.digest[:8]}.rejected"
+    atomic_write(path, document.render() + f"# rejected: {reason}\n", mode=0o600)
+    return path
+
+
+def reject_raw_and_restore(raw: str, reason: str) -> Path:
+    REJECTED_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = REJECTED_DIR / f"rules.conf.{stamp}.invalid.rejected"
+    suffix = "" if raw.endswith("\n") else "\n"
+    atomic_write(path, raw + suffix + f"# rejected: {reason.replace(chr(10), '; ')}\n", mode=0o600)
+    if LAST_GOOD_PATH.exists():
+        atomic_write(CONFIG_PATH, LAST_GOOD_PATH.read_text(encoding="utf-8"))
+    return path
+
+
+def _old_plan() -> list[RouteEntry]:
+    routing = _state().get("routing", [])
+    return deserialize_plan(routing) if isinstance(routing, list) else []
+
+
+def _restore_old(old_document: Document | None, old_plan: list[RouteEntry]) -> list[str]:
+    errors: list[str] = []
+    if old_document is None:
+        return ["no last-good configuration exists; automatic rollback is unavailable"]
+    try:
+        atomic_write(CONFIG_PATH, old_document.render())
+        atomic_write(ACTIVE_CONFIG_PATH, old_document.render(), mode=0o600)
+    except Exception as error:
+        errors.append(f"restore configuration: {error}")
+    try:
+        _restart_auth()
+    except Exception as error:
+        errors.append(f"restore authentication gateway: {error}")
+    try:
+        apply_plan(old_plan)
+    except Exception as error:
+        errors.append(f"restore policy routing: {error}")
+    try:
+        if LAST_GOOD_NFT_PATH.exists():
+            apply_nft(LAST_GOOD_NFT_PATH)
+        else:
+            remove_managed_table()
+    except Exception as error:
+        errors.append(f"restore nftables: {error}")
+    if not errors:
+        errors.extend(verify_runtime(old_document, old_plan))
+    return errors
+
+
+def commit(
+    document: Document,
+    *,
+    config_already_written: bool,
+    expected_config_text: str | None = None,
+) -> list[str]:
+    old_document = parse_file(LAST_GOOD_PATH) if LAST_GOOD_PATH.exists() else None
+    old_plan = _old_plan()
+    try:
+        prepared = prepare(document)
+    except Exception as error:
+        rejected = _save_rejected(document, str(error).replace("\n", "; "))
+        if old_document is not None:
+            atomic_write(CONFIG_PATH, old_document.render())
+        raise ApplyError(
+            f"candidate rejected before apply: {error}\n"
+            f"rejected candidate: {rejected}\n"
+            "last-good configuration restored; runtime was not changed"
+        ) from error
+    if expected_config_text is not None:
+        current_text = CONFIG_PATH.read_text(encoding="utf-8")
+        if current_text != expected_config_text:
+            rejected = _save_rejected(document, "rules.conf changed concurrently")
+            prepared.nft_path.unlink(missing_ok=True)
+            raise ApplyError(
+                "rules.conf changed during the operation; no runtime state was changed\n"
+                f"rejected candidate: {rejected}"
+            )
+    journal = {
+        "candidate": document.digest,
+        "previous": old_document.digest if old_document else None,
+        "phase": "prepared",
+    }
+    atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
+    try:
+        if not config_already_written:
+            atomic_write(CONFIG_PATH, document.render())
+        atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o600)
+        journal["phase"] = "applying"
+        atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
+
+        _restart_auth()
+        apply_plan(prepared.plan)
+        apply_nft(prepared.nft_path)
+        errors = verify_runtime(document, prepared.plan)
+        if errors:
+            raise ApplyError("final runtime verification failed:\n" + "\n".join(errors))
+
+        atomic_write(LAST_GOOD_PATH, document.render(), mode=0o600)
+        atomic_write(LAST_GOOD_NFT_PATH, prepared.nft_text, mode=0o600)
+        atomic_write(GENERATED_NFT_PATH, prepared.nft_text)
+        _write_state(document, prepared.plan)
+        _backup_successful(old_document)
+        TRANSACTION_PATH.unlink(missing_ok=True)
+        return prepared.validation.warnings
+    except Exception as error:
+        rejected = _save_rejected(document, str(error).replace("\n", "; "))
+        rollback_errors = _restore_old(old_document, old_plan)
+        if not rollback_errors:
+            TRANSACTION_PATH.unlink(missing_ok=True)
+        detail = f"apply failed: {error}\nrejected candidate: {rejected}"
+        if rollback_errors:
+            detail += "\nrollback errors:\n" + "\n".join(rollback_errors)
+        else:
+            detail += "\nprevious last-good state restored"
+        raise ApplyError(detail) from error
+    finally:
+        prepared.nft_path.unlink(missing_ok=True)
+
+
+def reconcile_last_good() -> str:
+    if not LAST_GOOD_PATH.exists():
+        raise ApplyError("no last-good configuration is available")
+    document = parse_file(LAST_GOOD_PATH)
+    state = _state()
+    saved_plan = deserialize_plan(state.get("routing", [])) if isinstance(state.get("routing"), list) else []
+    if state.get("digest") == document.digest and not verify_runtime(document, saved_plan):
+        return document.digest
+    prepared = prepare(document)
+    try:
+        atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o600)
+        _restart_auth()
+        apply_plan(prepared.plan)
+        apply_nft(prepared.nft_path)
+        errors = verify_runtime(document, prepared.plan)
+        if errors:
+            raise ApplyError("reconcile verification failed:\n" + "\n".join(errors))
+        atomic_write(LAST_GOOD_NFT_PATH, prepared.nft_text, mode=0o600)
+        atomic_write(GENERATED_NFT_PATH, prepared.nft_text)
+        _write_state(document, prepared.plan)
+        TRANSACTION_PATH.unlink(missing_ok=True)
+        return document.digest
+    finally:
+        prepared.nft_path.unlink(missing_ok=True)
