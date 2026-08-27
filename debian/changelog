@@ -1,16 +1,11 @@
-natbridge (0.1.3) unstable; urgency=medium
-
-  * Support batch rule selectors in nat passwd.
-  * Validate all password selectors before applying changes.
-
- -- NATBridge Maintainers <natbridge-maintainers@example.invalid>  Thu, 27 Aug 2026 23:11:25 +0800
-
 natbridge (0.1.2) unstable; urgency=medium
 
   * Support public and private local IPv4 entry addresses.
   * Add multi-interface forwarding and all-interface rule expansion.
+  * Support batch rule selectors in nat passwd.
+  * Validate all password selectors before applying changes.
 
- -- NATBridge Maintainers <natbridge-maintainers@example.invalid>  Thu, 27 Aug 2026 21:00:00 +0800
+ -- NATBridge Maintainers <natbridge-maintainers@example.invalid>  Thu, 27 Aug 2026 23:11:25 +0800
 
 natbridge (0.1.1) unstable; urgency=medium
 
