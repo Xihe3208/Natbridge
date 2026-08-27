@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 import http.client
@@ -10,7 +9,7 @@ import socket
 import threading
 from urllib.parse import parse_qs
 
-from .auth import Authenticator
+from .auth import Authenticator, LoginAttemptResult
 from .config import GatewayConfig
 from .proxy import (
     STREAM_CHUNK_SIZE,
@@ -104,10 +103,11 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
                 return
             form = self.rfile.read(content_length).decode("utf-8", "replace")
             password = parse_qs(form, keep_blank_values=True).get("password", [""])[0]
-            if not auth.may_attempt(client_ip):
+            result = auth.authenticate_password(client_ip, password)
+            if result is LoginAttemptResult.RATE_LIMITED:
                 self.send_error(HTTPStatus.TOO_MANY_REQUESTS, "Too many password attempts; try again later")
                 return
-            if not hmac.compare_digest(password, auth.expected_password()):
+            if result is LoginAttemptResult.INVALID_PASSWORD:
                 self._show_login("访问密码错误")
                 return
 

@@ -9,9 +9,16 @@ import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from http.cookies import SimpleCookie
 
 from .config import AuthConfig
+
+
+class LoginAttemptResult(Enum):
+    SUCCESS = "success"
+    INVALID_PASSWORD = "invalid-password"
+    RATE_LIMITED = "rate-limited"
 
 
 class Authenticator:
@@ -69,7 +76,15 @@ class Authenticator:
         expires_at = int(time.time()) + self.config.cookie_lifetime
         return f"{expires_at}.{self._sign(expires_at, client_ip)}"
 
-    def may_attempt(self, client_ip: str) -> bool:
+    def authenticate_password(self, client_ip: str, password: str) -> LoginAttemptResult:
+        """Validate one password attempt and update failure state atomically.
+
+        The rate-limit decision and password result must share one lock. If
+        they were separate, concurrent requests could all pass the limit
+        check before recording their failures. Only an invalid password is
+        recorded; a successful login clears the client's old failures.
+        """
+
         now = time.time()
         with self.attempts_lock:
             attempts = [
@@ -79,7 +94,10 @@ class Authenticator:
             ]
             if len(attempts) >= self.config.max_attempts:
                 self.attempts[client_ip] = attempts
-                return False
-            attempts.append(now)
-            self.attempts[client_ip] = attempts
-            return True
+                return LoginAttemptResult.RATE_LIMITED
+            if not hmac.compare_digest(password, self.expected_password()):
+                attempts.append(now)
+                self.attempts[client_ip] = attempts
+                return LoginAttemptResult.INVALID_PASSWORD
+            self.attempts.pop(client_ip, None)
+            return LoginAttemptResult.SUCCESS

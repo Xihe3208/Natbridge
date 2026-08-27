@@ -3,12 +3,16 @@ from __future__ import annotations
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
+from pathlib import Path
 import socket
 import socketserver
+import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
-from natbridge.auth.config import GatewayConfig
+from natbridge.auth.auth import Authenticator, LoginAttemptResult
+from natbridge.auth.config import AuthConfig, GatewayConfig
 from natbridge.auth.handlers import create_handler
 from natbridge.auth.proxy import STREAM_CHUNK_SIZE, relay_http_body, without_cookie
 
@@ -35,6 +39,140 @@ class NeverAuthenticated:
 class NoopTemplates:
     def render_login(self, _error: str = "") -> bytes:
         return b"login"
+
+
+class LoginTemplatesStub:
+    def render_login(self, error: str = "") -> bytes:
+        return error.encode("utf-8")
+
+
+class AuthenticatorTests(unittest.TestCase):
+    @staticmethod
+    def make_config(secret_path: Path, *, max_attempts: int = 5) -> AuthConfig:
+        return AuthConfig(
+            cookie_name="NATBridgeAccess",
+            login_path="/auth/login",
+            static_prefix="/auth/static/",
+            server_version="NATBridgeAuthGateway/test",
+            max_attempts=max_attempts,
+            attempt_window=300,
+            secret_path=secret_path,
+        )
+
+    def test_successful_passwords_do_not_consume_failure_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            Authenticator, "expected_password", return_value="2468"
+        ):
+            auth = Authenticator(self.make_config(Path(temporary) / "secret"))
+            results = [auth.authenticate_password("192.0.2.10", "2468") for _ in range(6)]
+
+        self.assertEqual(results, [LoginAttemptResult.SUCCESS] * 6)
+
+    def test_failed_passwords_reach_rate_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            Authenticator, "expected_password", return_value="2468"
+        ):
+            auth = Authenticator(self.make_config(Path(temporary) / "secret"))
+            results = [auth.authenticate_password("192.0.2.10", "wrong") for _ in range(6)]
+
+        self.assertEqual(results[:5], [LoginAttemptResult.INVALID_PASSWORD] * 5)
+        self.assertEqual(results[5], LoginAttemptResult.RATE_LIMITED)
+
+    def test_success_clears_failures_and_ips_are_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            Authenticator, "expected_password", return_value="2468"
+        ):
+            auth = Authenticator(self.make_config(Path(temporary) / "secret"))
+            for _ in range(4):
+                self.assertIs(
+                    auth.authenticate_password("192.0.2.10", "wrong"),
+                    LoginAttemptResult.INVALID_PASSWORD,
+                )
+            self.assertIs(
+                auth.authenticate_password("192.0.2.10", "2468"),
+                LoginAttemptResult.SUCCESS,
+            )
+            for _ in range(5):
+                self.assertIs(
+                    auth.authenticate_password("192.0.2.10", "wrong"),
+                    LoginAttemptResult.INVALID_PASSWORD,
+                )
+            self.assertIs(
+                auth.authenticate_password("192.0.2.10", "wrong"),
+                LoginAttemptResult.RATE_LIMITED,
+            )
+
+            for _ in range(5):
+                self.assertIs(
+                    auth.authenticate_password("192.0.2.20", "wrong"),
+                    LoginAttemptResult.INVALID_PASSWORD,
+                )
+            self.assertIs(
+                auth.authenticate_password("192.0.2.20", "wrong"),
+                LoginAttemptResult.RATE_LIMITED,
+            )
+
+
+class LoginIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.server: QuietHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+
+    def tearDown(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=3)
+        self.temporary.cleanup()
+
+    def start_server(self) -> int:
+        config = GatewayConfig(
+            cookie_name="NATBridgeAccess",
+            login_path="/auth/login",
+            static_prefix="/auth/static/",
+            server_version="NATBridgeAuthGateway/test",
+            max_attempts=5,
+            attempt_window=300,
+            secret_path=Path(self.temporary.name) / "secret",
+            listen_address="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=1,
+        )
+        auth = Authenticator(config)
+        handler = create_handler(config, auth, LoginTemplatesStub())
+        self.server = QuietHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return self.server.server_port
+
+    @staticmethod
+    def login(port: int, password: str) -> int:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            connection.request("POST", "/auth/login", body=f"password={password}")
+            response = connection.getresponse()
+            response.read()
+            return response.status
+        finally:
+            connection.close()
+
+    def test_successful_logins_do_not_return_too_many_requests(self) -> None:
+        with patch.object(Authenticator, "expected_password", return_value="2468"):
+            port = self.start_server()
+            statuses = [self.login(port, "2468") for _ in range(6)]
+
+        self.assertEqual(statuses, [HTTPStatus.SEE_OTHER] * 6)
+
+    def test_failed_logins_return_too_many_requests_after_threshold(self) -> None:
+        with patch.object(Authenticator, "expected_password", return_value="2468"):
+            port = self.start_server()
+            statuses = [self.login(port, "wrong") for _ in range(6)]
+
+        self.assertEqual(statuses[:5], [HTTPStatus.UNAUTHORIZED] * 5)
+        self.assertEqual(statuses[5], HTTPStatus.TOO_MANY_REQUESTS)
 
 
 class GatewayIntegrationTest(unittest.TestCase):
