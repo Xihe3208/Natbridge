@@ -5,11 +5,7 @@ from pathlib import Path
 
 
 @dataclass(frozen=True)
-class GatewayConfig:
-    listen_address: str = "8.138.210.123"
-    listen_port: int = 20000
-    upstream_host: str = "192.168.1.100"
-    upstream_port: int = 80
+class AuthConfig:
     cookie_name: str = "NoFRP0Access"
     cookie_lifetime: int = 300
     max_attempts: int = 5
@@ -20,4 +16,29 @@ class GatewayConfig:
     max_login_body_size: int = 1024
 
 
-CONFIG = GatewayConfig()
+@dataclass(frozen=True)
+class GatewayConfig(AuthConfig):
+    listen_address: str = ""
+    listen_port: int = 0
+    upstream_host: str = ""
+    upstream_port: int = 0
+
+
+AUTH_CONFIG = AuthConfig()
+
+
+def load_gateway_configs(path: Path) -> list[GatewayConfig]:
+    from nat_forward.parser import parse_file
+
+    document = parse_file(path)
+    return [
+        GatewayConfig(
+            **AUTH_CONFIG.__dict__,
+            listen_address=rule.public_ip,
+            listen_port=rule.public_port,
+            upstream_host=rule.target_ip,
+            upstream_port=rule.target_port,
+        )
+        for rule in document.rules
+        if rule.password
+    ]

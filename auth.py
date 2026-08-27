@@ -11,11 +11,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 
-from .config import GatewayConfig
+from .config import AuthConfig
 
 
 class Authenticator:
-    def __init__(self, config: GatewayConfig) -> None:
+    def __init__(self, config: AuthConfig) -> None:
         self.config = config
         self.secret = self._load_secret()
         self.attempts: dict[str, list[float]] = {}

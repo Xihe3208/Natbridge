@@ -5,7 +5,7 @@ from __future__ import annotations
 from html import escape
 from pathlib import Path
 
-from .config import GatewayConfig
+from .config import AuthConfig
 
 
 STATIC_CONTENT_TYPES = {
@@ -15,7 +15,7 @@ STATIC_CONTENT_TYPES = {
 
 
 class LoginTemplates:
-    def __init__(self, config: GatewayConfig) -> None:
+    def __init__(self, config: AuthConfig) -> None:
         self.template_dir: Path = config.template_dir
 
     def render_login(self, error: str = "") -> bytes:
