@@ -10,7 +10,7 @@ import unittest
 
 from natbridge.auth.config import GatewayConfig
 from natbridge.auth.handlers import create_handler
-from natbridge.auth.proxy import STREAM_CHUNK_SIZE, relay_http_body
+from natbridge.auth.proxy import STREAM_CHUNK_SIZE, relay_http_body, without_cookie
 
 
 class QuietHTTPServer(ThreadingHTTPServer):
@@ -114,6 +114,56 @@ class GatewayIntegrationTest(unittest.TestCase):
                 self.assertEqual(response.getheader("Accept-Ranges"), "bytes")
                 self.assertEqual(response.read(), payload[start : end + 1])
                 connection.close()
+
+    def test_natbridge_cookie_is_removed_but_other_cookies_are_forwarded(self) -> None:
+        received_cookies: list[str | None] = []
+
+        class CookieHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                received_cookies.append(self.headers.get("Cookie"))
+                body = b"accepted"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream_port = self.start_upstream(CookieHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        cases = (
+            ("Cookie", "NATBridgeAccess=auth; session=one; theme=dark", "session=one; theme=dark"),
+            ("Cookie", "session=two; NATBridgeAccess=auth; theme=dark", "session=two; theme=dark"),
+            ("Cookie", "session=three; theme=dark; NATBridgeAccess=auth", "session=three; theme=dark"),
+            ("Cookie", "session=four;NATBridgeAccess=auth;  theme=dark", "session=four; theme=dark"),
+            ("Cookie", "NATBridgeAccess=auth", None),
+            ("Cookie", "NATBridgeAccessToken=keep; session=five", "NATBridgeAccessToken=keep; session=five"),
+            ("cookie", "NATBridgeAccess=auth; session=six", "session=six"),
+        )
+        for header_name, cookie_header, expected in cases:
+            with self.subTest(cookie_header=cookie_header):
+                connection, response = self.gateway_request(
+                    gateway_port, headers={header_name: cookie_header}
+                )
+                self.assertEqual(response.status, HTTPStatus.OK)
+                self.assertEqual(response.read(), b"accepted")
+                connection.close()
+
+        self.assertEqual(received_cookies, [expected for _name, _cookie, expected in cases])
+
+    def test_without_cookie_keeps_cookie_values_and_matches_exact_name(self) -> None:
+        self.assertEqual(
+            without_cookie(" session=one ; NATBridgeAccess=auth ; theme=dark ", "NATBridgeAccess"),
+            "session=one; theme=dark",
+        )
+        self.assertEqual(
+            without_cookie("NATBridgeAccessToken=keep; session=two", "NATBridgeAccess"),
+            "NATBridgeAccessToken=keep; session=two",
+        )
+        self.assertIsNone(without_cookie(" NATBridgeAccess=auth ", "NATBridgeAccess"))
 
     def test_sse_first_event_arrives_before_upstream_finishes(self) -> None:
         first = b"data: first\n\n"

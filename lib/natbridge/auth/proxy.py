@@ -61,6 +61,27 @@ def is_websocket_upgrade(headers: Mapping[str, str]) -> bool:
     )
 
 
+def without_cookie(cookie_header: str | None, cookie_name: str) -> str | None:
+    """Remove one exact cookie from a Cookie header.
+
+    Cookie names are matched exactly, while surrounding whitespace is
+    normalized when the remaining cookie pairs are joined.  Returning None
+    for an empty result lets callers omit the header entirely.
+    """
+
+    if cookie_header is None:
+        return None
+
+    remaining: list[str] = []
+    for pair in cookie_header.split(";"):
+        name, separator, _value = pair.partition("=")
+        if separator and name.strip() == cookie_name:
+            continue
+        if pair.strip():
+            remaining.append(pair.strip())
+    return "; ".join(remaining) or None
+
+
 RequestBody = bytes | bytearray | Iterable[bytes] | None
 
 
@@ -96,6 +117,12 @@ def open_upstream(
         for key, value in headers.items()
         if key.lower() not in excluded
     }
+    for key in [key for key in upstream_headers if key.lower() == "cookie"]:
+        cookie = without_cookie(upstream_headers[key], config.cookie_name)
+        if cookie is None:
+            del upstream_headers[key]
+        else:
+            upstream_headers[key] = cookie
     upstream_headers["Host"] = f"{config.upstream_host}:{config.upstream_port}"
     upstream_headers["X-Forwarded-For"] = client_ip
     upstream_headers["X-Forwarded-Proto"] = "http"
