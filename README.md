@@ -21,8 +21,8 @@ NATBridge 是配置驱动的 IPv4 端口转发管理器。正式命令为 `nat`�
 /etc/natbridge/rules.conf          # 唯一端口映射配置源
 /etc/natbridge/natbridge.conf      # 认证及全局配置
 /var/lib/natbridge/                # active、last-good、备份、rejected 和认证密钥
-/run/natbridge/                    # 事务候选和运行时临时文件
-/run/lock/natbridge.lock           # 不随运行时清理删除的全局事务锁
+/run/natbridge/                    # 事务候选临时文件
+/run/lock/natbridge.lock           # 所有写操作及卸载流程共享的锁
 /usr/bin/nat                      # 指向 /opt/natbridge/app/nat（Debian 包）
 /lib/systemd/system/natbridge*    # Debian 包安装的 systemd unit
 ```
@@ -76,7 +76,9 @@ nat reload
 `nat uninstall` 会先让用户选择卸载模式，再展示影响并进行一次安全默认值为
 `[y/N]` 的二次确认。模式 1 删除程序和全部运行时状态，但保留
 `/etc/natbridge/` 配置以及 `/var/lib/natbridge/auth/secret`；模式 2 另外删除
-这些配置和认证数据。取消确认不会停止服务或改变任何网络状态。
+这些配置和认证数据。确认后由 `dpkg --remove` 的 `prerm` 清理服务和网络运行态，
+由 `postrm` 在包文件移除后按所选模式清理数据；因此 dpkg 在开始卸载前失败不会
+提前破坏已安装程序、配置或运行状态。取消确认不会停止服务或改变任何网络状态。
 
 ## CLI
 
@@ -92,7 +94,7 @@ nat status
 nat uninstall
 ```
 
-所有需要事务互斥的 `nat` 操作共享 `/run/lock/natbridge.lock`，并执行候选生成、验证、认证更新、routing 更新、nftables 应用和最终运行态验证。锁不位于会被卸载清理的 `/run/natbridge/` 中。失败候选进入 `/var/lib/natbridge/rejected/`；只有成功提交才生成最近五份历史备份。
+所有需要事务互斥的 `nat` 操作及卸载流程共享 `/run/lock/natbridge.lock`，并执行候选生成、验证、认证更新、routing 更新、nftables 应用和最终运行态验证。锁不位于会被卸载清理的 `/run/natbridge/` 中。失败候选进入 `/var/lib/natbridge/rejected/`；只有成功提交才生成最近五份历史备份。
 
 ## HTTP 认证
 

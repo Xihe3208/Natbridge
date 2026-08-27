@@ -10,87 +10,62 @@ from unittest.mock import patch
 from natbridge.cli import _remove_package, command_uninstall, main
 from natbridge.cleanup import main as cleanup_main, remove_runtime_data, stop_services
 from natbridge.paths import LOCK_HELD_ENV
+from natbridge.system import CommandError
 
 
 class UninstallCliTests(unittest.TestCase):
     def test_cancel_after_keep_selection_has_no_side_effect(self) -> None:
         with (
             patch("builtins.input", side_effect=["1", "n"]),
-            patch("natbridge.cli.cleanup_for_uninstall") as cleanup,
             patch("natbridge.cli._remove_package") as remove_package,
         ):
             result = main(["uninstall"])
         self.assertEqual(result, 1)
-        cleanup.assert_not_called()
         remove_package.assert_not_called()
 
     def test_enter_after_complete_selection_has_no_side_effect(self) -> None:
         with (
             patch("builtins.input", side_effect=["2", ""]),
-            patch("natbridge.cli.cleanup_for_uninstall") as cleanup,
             patch("natbridge.cli._remove_package") as remove_package,
         ):
             result = main(["uninstall"])
         self.assertEqual(result, 1)
-        cleanup.assert_not_called()
         remove_package.assert_not_called()
 
-    def test_confirmed_keep_uninstall_cleans_then_removes_package(self) -> None:
-        calls: list[str] = []
+    def test_confirmed_keep_uninstall_only_removes_package(self) -> None:
         with (
             patch("builtins.input", side_effect=["1", "yes"]),
             patch("natbridge.cli._confirm", return_value=True),
             patch("natbridge.cli.locked"),
-            patch("natbridge.cli.cleanup_for_uninstall", side_effect=lambda **_: calls.append("cleanup")),
-            patch("natbridge.cli._remove_package", side_effect=lambda **_: calls.append("package")),
-        ):
-            result = command_uninstall(type("Args", (), {})())
-        self.assertEqual(result, 0)
-        self.assertEqual(calls, ["cleanup", "package"])
-
-    def test_confirmed_complete_uninstall_cleans_then_removes_package(self) -> None:
-        with (
-            patch("builtins.input", side_effect=["2", "y"]),
-            patch("natbridge.cli._confirm", return_value=True),
-            patch("natbridge.cli.locked"),
-            patch("natbridge.cli.cleanup_for_uninstall") as cleanup,
             patch("natbridge.cli._remove_package") as remove_package,
         ):
             result = command_uninstall(type("Args", (), {})())
         self.assertEqual(result, 0)
-        cleanup.assert_called_once_with(keep_configuration=False)
-        remove_package.assert_called_once_with(keep_configuration=False)
+        remove_package.assert_called_once_with(keep_configuration=True)
 
-    def test_uninstall_holds_lock_through_package_removal(self) -> None:
-        events: list[str] = []
-
-        @contextmanager
-        def fake_lock(**_: object):
-            events.append("lock acquired")
-            try:
-                yield
-            finally:
-                events.append("lock released")
-
-        def cleanup(**_: object) -> None:
-            self.assertEqual(events, ["lock acquired"])
-            events.append("cleanup")
-
-        def remove_package(**_: object) -> None:
-            self.assertEqual(events, ["lock acquired", "cleanup"])
-            events.append("package removal")
-
+    def test_confirmed_complete_uninstall_only_removes_package(self) -> None:
         with (
             patch("builtins.input", side_effect=["2", "y"]),
             patch("natbridge.cli._confirm", return_value=True),
-            patch("natbridge.cli.locked", side_effect=fake_lock),
-            patch("natbridge.cli.cleanup_for_uninstall", side_effect=cleanup),
-            patch("natbridge.cli._remove_package", side_effect=remove_package),
+            patch("natbridge.cli.locked"),
+            patch("natbridge.cli._remove_package") as remove_package,
         ):
             result = command_uninstall(type("Args", (), {})())
-
         self.assertEqual(result, 0)
-        self.assertEqual(events, ["lock acquired", "cleanup", "package removal", "lock released"])
+        remove_package.assert_called_once_with(keep_configuration=False)
+
+    def test_confirmed_uninstall_does_not_clean_before_dpkg(self) -> None:
+        with (
+            patch("builtins.input", side_effect=["2", "y"]),
+            patch("natbridge.cli._confirm", return_value=True),
+            patch("natbridge.cli.locked"),
+            patch("natbridge.cli._remove_package") as remove_package,
+            patch("natbridge.cleanup.cleanup_runtime") as cleanup_runtime,
+        ):
+            result = command_uninstall(type("Args", (), {})())
+        self.assertEqual(result, 0)
+        remove_package.assert_called_once_with(keep_configuration=False)
+        cleanup_runtime.assert_not_called()
 
     def test_package_removal_passes_outer_lock_marker_to_dpkg(self) -> None:
         result = subprocess.CompletedProcess([], 0, stdout="", stderr="")
@@ -102,15 +77,40 @@ class UninstallCliTests(unittest.TestCase):
         environment = run.call_args.kwargs["env"]
         self.assertEqual(environment[LOCK_HELD_ENV], "1")
 
+    def test_dpkg_failure_does_not_run_cleanup_in_cli(self) -> None:
+        with (
+            patch("natbridge.cli._package_is_installed", return_value=True),
+            patch("natbridge.cli.run", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="locked")),
+        ):
+            with self.assertRaises(CommandError):
+                _remove_package(keep_configuration=False)
+
+    def test_cleanup_entrypoint_runtime_only_does_not_remove_persistent_data(self) -> None:
+        events: list[str] = []
+
+        @contextmanager
+        def fake_lock(**_: object):
+            events.append("lock")
+            yield
+
+        with (
+            patch.dict("os.environ", {LOCK_HELD_ENV: ""}),
+            patch("natbridge.cleanup.locked", side_effect=fake_lock),
+            patch("natbridge.cleanup.cleanup_runtime") as runtime,
+            patch("natbridge.cleanup.remove_runtime_data") as remove_data,
+        ):
+            result = cleanup_main(["--runtime-only"])
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["lock"])
+        runtime.assert_called_once_with()
+        remove_data.assert_not_called()
     def test_invalid_mode_has_no_side_effect(self) -> None:
         with (
             patch("builtins.input", return_value="3"),
-            patch("natbridge.cli.cleanup_for_uninstall") as cleanup,
             patch("natbridge.cli._remove_package") as remove_package,
         ):
             result = main(["uninstall"])
         self.assertEqual(result, 1)
-        cleanup.assert_not_called()
         remove_package.assert_not_called()
 
 

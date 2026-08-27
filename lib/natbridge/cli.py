@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from .io import locked
-from .cleanup import CleanupError, cleanup_for_uninstall
+from .cleanup import CleanupError
 from .model import ALL_INTERFACES, Rule, expand_rule
 from .parser import ConfigError, Document, parse_file, parse_text
 from .paths import (
@@ -650,9 +650,8 @@ def _remove_package(*, keep_configuration: bool) -> None:
         return
     environment = os.environ.copy()
     environment["NATBRIDGE_REMOVE_KEEP_CONFIG"] = "1" if keep_configuration else "0"
-    # nat uninstall keeps the transaction lock while dpkg runs prerm/postrm.
-    # The maintainer scripts use this marker to avoid trying to acquire the
-    # same lock again in a child process.
+    # Keep the transaction lock while dpkg executes prerm/postrm. The
+    # maintainer scripts use this marker to avoid reacquiring the same lock.
     environment[LOCK_HELD_ENV] = "1"
     result = run(
         ["/usr/bin/dpkg", "--remove", PACKAGE_NAME],
@@ -676,8 +675,10 @@ def command_uninstall(_: argparse.Namespace) -> int:
         print("Uninstall cancelled.")
         return 1
 
+    # Do not touch NATBridge state before dpkg has accepted the removal. If
+    # dpkg is locked or otherwise fails before running prerm, the installed
+    # package and all of its state remain intact.
     with locked(exclusive=True):
-        cleanup_for_uninstall(keep_configuration=keep_configuration)
         _remove_package(keep_configuration=keep_configuration)
     print("NATBridge uninstalled; configuration kept." if keep_configuration else "NATBridge completely removed.")
     return 0

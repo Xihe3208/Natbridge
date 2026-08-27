@@ -17,6 +17,8 @@ BACKUP_DIR = STATE_DIR / "backups"
 REJECTED_DIR = STATE_DIR / "rejected"
 RUN_DIR = Path("/run/natbridge")
 AUTH_RUNTIME_DIR = Path("/run/natbridge-auth")
+# Keep the coordination lock outside RUN_DIR: uninstall removes RUN_DIR while
+# nat uninstall holds the lock across dpkg --remove and its maintainer scripts.
 LOCK_PATH = Path("/run/lock/natbridge.lock")
 LOCK_HELD_ENV = "NATBRIDGE_LOCK_HELD"
 IPV4_FORWARDING_CONFIG_PATH = Path("/etc/sysctl.d/99-natbridge-ip-forward.conf")

@@ -13,9 +13,15 @@ from .ownership import OwnershipError, label_name, load_label_bit, load_owner_id
 from .paths import (
     AUTH_RUNTIME_DIR,
     CONFIG_DIR,
+<<<<<<< HEAD
     OWNER_ID_PATH,
     OWNER_LABEL_BIT_PATH,
     LOCK_HELD_ENV,
+=======
+    LOCK_HELD_ENV,
+    MARK_BASE,
+    MAX_INTERFACES,
+>>>>>>> 0b1cff1 (fix: defer uninstall cleanup until dpkg removal)
     RUN_DIR,
     STATE_DIR,
 )
@@ -191,24 +197,40 @@ def remove_runtime_data(*, keep_configuration: bool, preserve_ownership: bool = 
 
 
 def cleanup_for_uninstall(*, keep_configuration: bool) -> None:
-    """Stop services and clear all NATBridge runtime state before package removal."""
+    """Clean runtime state and, when requested, persistent NATBridge data."""
+    cleanup_runtime()
+    # postrm still needs the label/owner records to remove the conntrack label
+    # mapping safely after dpkg has completed file removal.
+    remove_runtime_data(keep_configuration=keep_configuration, preserve_ownership=True)
+
+
+def cleanup_runtime() -> None:
+    """Stop services and clear NATBridge runtime state."""
     errors = stop_services()
     errors.extend(cleanup_network())
     if errors:
         raise CleanupError("NATBridge cleanup failed:\n" + "\n".join(errors))
-    # Keep the owner identity until the package's postrm removes its
-    # conntrack-label map entry. This also lets dpkg invoke prerm cleanup a
-    # second time without losing the identity needed for ownership checks.
-    remove_runtime_data(keep_configuration=keep_configuration, preserve_ownership=True)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Clean NATBridge runtime state")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runtime-only", action="store_true")
     mode.add_argument("--keep-config", action="store_true")
     mode.add_argument("--remove-all", action="store_true")
     args = parser.parse_args(argv)
+    if args.runtime_only:
+        if os.environ.get(LOCK_HELD_ENV) == "1":
+            cleanup_runtime()
+        else:
+            with locked(exclusive=True):
+                cleanup_runtime()
+        return 0
+
     keep_configuration = args.keep_config
+    # Direct apt/dpkg maintainer-script calls serialize with nat operations.
+    # nat uninstall already owns this lock while dpkg runs, so its marker
+    # avoids a self-deadlock in the child maintainer script.
     if os.environ.get(LOCK_HELD_ENV) == "1":
         cleanup_for_uninstall(keep_configuration=keep_configuration)
     else:

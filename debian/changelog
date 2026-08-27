@@ -1,5 +1,7 @@
 natbridge (0.1.4) unstable; urgency=medium
 
+  * Defer nat uninstall cleanup to dpkg maintainer scripts so an early
+    package-manager failure leaves the installed package and runtime intact.
   * Stream authenticated HTTP responses with bounded memory usage.
   * Preserve HTTP response framing and Range responses through the gateway.
   * Add WebSocket upgrade tunneling and streaming proxy integration tests.
