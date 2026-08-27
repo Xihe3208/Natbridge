@@ -10,6 +10,17 @@ from natbridge.system import ipv4_interfaces
 
 
 DEFAULT_CONFIG_PATH = Path("/etc/natbridge/natbridge.conf")
+DEFAULT_SECRET_PATH = Path("/var/lib/natbridge/auth/secret")
+
+
+def default_secret_path() -> Path:
+    explicit_path = os.environ.get("NATBRIDGE_SECRET_PATH")
+    if explicit_path:
+        return Path(explicit_path)
+    credentials_directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    if credentials_directory:
+        return Path(credentials_directory) / "auth-secret"
+    return DEFAULT_SECRET_PATH
 
 
 @dataclass(frozen=True)
@@ -49,6 +60,7 @@ def load_auth_config(path: Path | None = None) -> AuthConfig:
         cookie_lifetime=section.getint("cookie_lifetime", fallback=300),
         max_attempts=section.getint("max_attempts", fallback=5),
         attempt_window=section.getint("attempt_window", fallback=300),
+        secret_path=default_secret_path(),
         upstream_timeout=section.getint("upstream_timeout", fallback=15),
         max_login_body_size=section.getint("max_login_body_size", fallback=1024),
     )

@@ -5,6 +5,7 @@
 
 override_dh_fixperms:
 	dh_fixperms
+	chmod 0640 debian/natbridge/etc/natbridge/natbridge.conf
 	chmod 0640 debian/natbridge/etc/natbridge/rules.conf
 	chmod 0700 debian/natbridge/var/lib/natbridge/auth
 	chmod 0700 debian/natbridge/var/lib/natbridge/backups

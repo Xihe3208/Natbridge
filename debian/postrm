@@ -1,6 +1,12 @@
 #!/bin/sh
 set -e
 
+auth_user_marker=/var/lib/natbridge.auth-user-created
+auth_user_created=0
+if [ -f "$auth_user_marker" ]; then
+    auth_user_created=1
+fi
+
 if [ "${NATBRIDGE_LOCK_HELD:-0}" != 1 ]; then
     if [ ! -d /run/lock ]; then
         install -d -m 0755 /run/lock
@@ -44,6 +50,33 @@ case "$1" in
             if [ -d /var/lib/natbridge/auth ]; then
                 find /var/lib/natbridge/auth -mindepth 1 -maxdepth 1 ! -name secret -exec rm -rf -- {} +
             fi
+            # The service account is removed below. Keep preserved data
+            # root-only instead of leaving a numeric GID with no owner.
+            if [ -d /etc/natbridge ]; then
+                chown root:root /etc/natbridge
+                chmod 0700 /etc/natbridge
+                chmod g-s /etc/natbridge
+            fi
+            if [ -d /var/lib/natbridge ]; then
+                chown root:root /var/lib/natbridge
+                chmod 0700 /var/lib/natbridge
+                chmod g-s /var/lib/natbridge
+            fi
+        fi
+        if [ "$auth_user_created" -eq 1 ]; then
+            if getent passwd natbridge-auth >/dev/null; then
+                auth_uid=$(id -u natbridge-auth)
+                auth_primary_group=$(id -gn natbridge-auth)
+                if [ "$auth_uid" -eq 0 ] || [ "$auth_primary_group" != "natbridge-auth" ]; then
+                    echo "Refusing to remove modified NATBridge service account" >&2
+                    exit 1
+                fi
+                deluser --system natbridge-auth
+            fi
+            if getent group natbridge-auth >/dev/null; then
+                delgroup --system natbridge-auth
+            fi
+            rm -f -- "$auth_user_marker"
         fi
         # Python may create caches below the package's private installation
         # tree while commands run. They are not tracked by dpkg.

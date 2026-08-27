@@ -35,7 +35,8 @@ class Authenticator:
             if secret:
                 return secret
         except FileNotFoundError:
-            pass
+            if os.environ.get("NATBRIDGE_SECRET_PATH") or os.environ.get("CREDENTIALS_DIRECTORY"):
+                raise RuntimeError(f"authentication secret is unavailable: {self.config.secret_path}")
 
         self.config.secret_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         secret = secrets.token_bytes(32)

@@ -104,6 +104,14 @@ nat uninstall
 
 认证密钥位于 `/var/lib/natbridge/auth/secret`，权限必须保持为 `0600`。更换密钥会使现有 Cookie 失效。
 
+`natbridge-auth.service` 使用专用的 `natbridge-auth` system user/group，而
+`natbridge.service` 仍以 root 运行以管理 nftables、policy routing 和 sysctl。
+认证服务只通过组读权限读取 `/etc/natbridge/natbridge.conf` 和 root 生成的
+`/var/lib/natbridge/active.conf`；`rules.conf`、生成的 nftables、备份及其他
+运行状态仍由 root 独占。secret 保持 `root:root 0600`，由 systemd 以只读
+`LoadCredential` 提供给认证进程，因此认证用户不能替换 secret 或修改任何
+NATBridge 配置。
+
 `pw:y` 认证通过后的 HTTP Gateway 使用有界流式反向代理：上游响应保持打开，按固定大小分块读取并立即写入客户端，不会把完整响应读入内存。已知 `Content-Length` 的响应保留长度；上游 chunked 或连接关闭分帧的响应会重新使用下游合法的 chunked framing。`Range`、`206 Partial Content`、`Content-Range`、`Accept-Ranges`、缓存和 Cookie 等端到端 header 会被保留，连接级 hop-by-hop header（包括 `Connection` 中动态声明的字段）不会机械转发。
 
 持续响应（例如 SSE）会在收到每个上游块后尽快发送。认证后的合法 WebSocket Upgrade 使用独立的原始 TCP 双向 tunnel，不解析或重新封装 WebSocket frame；认证仍然发生在 Upgrade 之前。
@@ -137,6 +145,11 @@ NATBridge 会运行时确保 `net.ipv4.ip_forward=1`，并按需创建
 - `natbridge.service`：恢复最后一次成功部署的运行态。
 - `natbridge-reconcile.timer`：周期检查并恢复 active/last-good。
 - `natbridge-auth.service`：HTTP 认证和代理执行组件。
+
+认证服务保留 `NoNewPrivileges=true`、`PrivateTmp=true`、`ProtectHome=true` 和
+`ProtectSystem=full`，并额外限制设备、内核接口、命名空间、实时权限和地址族。
+仅保留 `CAP_NET_BIND_SERVICE`，用于确有需要时监听 `<1024` 端口；不授予任何
+网络管理 capability。
 
 检查命令：
 
@@ -231,3 +244,7 @@ sudo apt install ./dist/natbridge_0.1.4_amd64.deb
 ```
 
 首次安装会创建空的 `/etc/natbridge/rules.conf`、安全默认的 `/etc/natbridge/natbridge.conf`，以及 `/var/lib/natbridge/` 下的认证、生成文件、备份和 rejected 目录。不会预置真实 NAT 规则；认证 secret 在缺失时生成并保持 `0600` 权限。`natbridge-auth.service` 和 `natbridge-reconcile.timer` 默认启用，`natbridge.service` 是按需执行的 oneshot 恢复单元。
+
+安装和升级会幂等创建 `natbridge-auth` system user/group；完整 remove/purge
+以及 `nat uninstall` 经过 Debian 包卸载流程后会删除本包创建的服务账号，不会
+留下可写的 NATBridge 状态或权限残留。

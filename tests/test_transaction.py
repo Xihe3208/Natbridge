@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -67,6 +68,7 @@ class TransactionTests(unittest.TestCase):
 
             self.assertEqual(paths["CONFIG_PATH"].read_text(), NEW)
             self.assertEqual(paths["ACTIVE_CONFIG_PATH"].read_text(), NEW)
+            self.assertEqual(stat.S_IMODE(paths["ACTIVE_CONFIG_PATH"].stat().st_mode), 0o640)
             self.assertEqual(paths["LAST_GOOD_PATH"].read_text(), NEW)
             backups = list(paths["BACKUP_DIR"].glob("rules.conf.*"))
             self.assertEqual(len(backups), 1)

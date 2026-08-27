@@ -264,7 +264,7 @@ def _restore_old(
         return errors
     try:
         atomic_write(CONFIG_PATH, old_document.render())
-        atomic_write(ACTIVE_CONFIG_PATH, old_document.render(), mode=0o600)
+        atomic_write(ACTIVE_CONFIG_PATH, old_document.render(), mode=0o640)
     except Exception as error:
         errors.append(f"restore configuration: {error}")
     try:
@@ -332,7 +332,7 @@ def commit(
     try:
         if not config_already_written:
             atomic_write(CONFIG_PATH, document.render())
-        atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o600)
+        atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o640)
         journal["phase"] = "applying"
         atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
 
@@ -396,7 +396,7 @@ def reconcile_last_good() -> str:
     prepared = prepare(document, previous_plan=saved_plan)
     try:
         _sync_forwarding(document)
-        atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o600)
+        atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o640)
         _restart_auth()
         created_routes = apply_plan(
             prepared.plan,
