@@ -169,6 +169,23 @@ def _split_values(values: list[str]) -> list[str]:
     return [part.strip() for value in values for part in value.split(",") if part.strip()]
 
 
+def _split_selectors(values: list[str]) -> list[str]:
+    """Split rule selectors on commas and whitespace without accepting empty items."""
+    selectors: list[str] = []
+    for value in values:
+        text = value.strip()
+        if not text:
+            continue
+        comma_parts = text.split(",")
+        if len(comma_parts) > 1 and any(not part.strip() for part in comma_parts):
+            raise ValueError("invalid selector list: empty selector")
+        for part in comma_parts:
+            selectors.extend(part.split())
+    if not selectors:
+        raise ValueError("at least one rule selector is required")
+    return selectors
+
+
 def command_list(_: argparse.Namespace) -> int:
     with locked(exclusive=False):
         _print_rules(parse_file(CONFIG_PATH))
@@ -324,43 +341,76 @@ def command_passwd(args: argparse.Namespace) -> int:
     with locked(exclusive=True):
         document = parse_file(CONFIG_PATH)
         original_text = CONFIG_PATH.read_text(encoding="utf-8")
-        if args.selector in {"on", "off"} and args.state is None:
-            args.state = args.selector
-            args.selector = None
-        if not args.selector:
+        selector_input = args.selector
+        state_input = args.state
+        if selector_input in {"on", "off"} and state_input is None:
+            state_input = selector_input
+            selector_input = None
+        if not selector_input:
             _print_rules(document)
-            args.selector = input("Rule number or IP:port/protocol: ").strip()
-        if args.state is None:
+            selector_input = input("Rule number or IP:port/protocol: ").strip()
+
+        selectors = _split_selectors([selector_input])
+        indices: list[int] = []
+        invalid: list[str] = []
+        for selector in selectors:
+            try:
+                indices.append(_select(document, selector))
+            except ValueError:
+                invalid.append(selector)
+        if invalid:
+            details = "; ".join(f"rule selector not found: {selector}" for selector in invalid)
+            raise ValueError(details)
+        indices = list(dict.fromkeys(indices))
+
+        if state_input is None:
             print("[1] Enable\n[2] Disable")
-            args.state = input("Select: ").strip().lower()
+            state_input = input("Select: ").strip().lower()
         state_aliases = {"1": "on", "enable": "on", "2": "off", "disable": "off"}
-        args.state = state_aliases.get(args.state, args.state)
-        if args.state not in {"on", "off"}:
+        state = state_aliases.get(state_input, state_input)
+        if state not in {"on", "off"}:
             raise ValueError("password state must be 1/enable/on or 2/disable/off")
-        index = _select(document, args.selector)
-        old = document.rules[index]
-        enable = args.state == "on"
-        replacement = Rule(
-            old.public_ip,
-            old.public_port,
-            old.target_ip,
-            old.target_port,
-            old.protocol,
-            enable,
-        )
-        if enable and old.protocol != "tcp":
-            raise ValueError("UDP cannot use the HTTP password gateway")
-        if not _warn_http(replacement, args.yes):
-            print("Cancelled.")
-            return 1
-        document.replace_rule(index, replacement)
+
+        enable = state == "on"
+        replacements: list[tuple[int, Rule]] = []
+        for index in indices:
+            old = document.rules[index]
+            replacement = Rule(
+                old.public_ip,
+                old.public_port,
+                old.target_ip,
+                old.target_port,
+                old.protocol,
+                enable,
+            )
+            if enable and old.protocol != "tcp":
+                raise ValueError("UDP cannot use the HTTP password gateway")
+            replacements.append((index, replacement))
+
+        http_replacements = [replacement for _, replacement in replacements if replacement.password]
+        if http_replacements:
+            for replacement in http_replacements:
+                print(
+                    f"Warning: {replacement.key_text} pw:y works only for an HTTP target.",
+                    file=sys.stderr,
+                )
+            if not _confirm(
+                "Confirm that all selected targets are HTTP",
+                assume_yes=args.yes,
+            ):
+                print("Cancelled.")
+                return 1
+
+        for index, replacement in replacements:
+            document.replace_rule(index, replacement)
         commit(
             document,
             config_already_written=False,
             expected_config_text=original_text,
         )
         _enable_reconcile_after_success()
-    print(f"Password {'enabled' if enable else 'disabled'}: {replacement.canonical()}")
+    for _, replacement in replacements:
+        print(f"Password {'enabled' if enable else 'disabled'}: {replacement.canonical()}")
     return 0
 
 

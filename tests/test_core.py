@@ -7,7 +7,7 @@ from unittest.mock import patch
 import json
 import subprocess
 
-from natbridge.cli import _compress_ports, _rule_from_text, _split_values
+from natbridge.cli import _compress_ports, _rule_from_text, _split_selectors, _split_values
 from natbridge.io import atomic_write, locked
 from natbridge.nft import generate_nft, runtime_rule_errors
 from natbridge.parser import ConfigError, parse_text
@@ -113,6 +113,10 @@ class ParserTests(unittest.TestCase):
 
     def test_batch_split_and_port_ranges(self) -> None:
         self.assertEqual(_split_values(["1,3", "5"]), ["1", "3", "5"])
+        for value in ("1 2", "1,2", "1, 2", "1  2", "1 2 5", "1,2,5", "1, 2, 5"):
+            self.assertEqual(_split_selectors([value]), value.replace(",", " ").split(), value)
+        with self.assertRaisesRegex(ValueError, "empty selector"):
+            _split_selectors(["1,,2"])
         self.assertEqual(_compress_ports([20005, 20001, 20002, 20004]), "20001-20002, 20004-20005")
 
 
