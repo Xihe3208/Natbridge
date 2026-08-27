@@ -4,6 +4,8 @@ from pathlib import Path
 CONFIG_PATH = Path("/etc/natbridge/rules.conf")
 CONFIG_DIR = Path("/etc/natbridge")
 STATE_DIR = Path("/var/lib/natbridge")
+OWNER_ID_PATH = STATE_DIR / "owner-id"
+OWNER_LABEL_BIT_PATH = STATE_DIR / "owner-label-bit"
 GENERATED_DIR = STATE_DIR / "generated"
 GENERATED_NFT_PATH = GENERATED_DIR / "nftables.nft"
 LAST_GOOD_PATH = STATE_DIR / "last-good.conf"
@@ -18,7 +20,11 @@ AUTH_RUNTIME_DIR = Path("/run/natbridge-auth")
 LOCK_PATH = RUN_DIR / "transaction.lock"
 
 NFT_TABLE = "natbridge"
+# Marks are allocated per installation instead of reserving a globally fixed
+# numeric range.  Keep the old constant as a compatibility reference for
+# callers which may still import it; new plans never allocate from it.
 MARK_BASE = 0x4E00
+MARK_MASK = 0xFFFFFFFF
 ROUTE_TABLE_BASE = 20100
 RULE_PRIORITY_BASE = 12000
 MAX_INTERFACES = 100

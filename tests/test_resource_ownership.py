@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from natbridge.cleanup import _clear_conntrack_state
+from natbridge.nft import apply_nft, generate_nft, remove_managed_table
+from natbridge.ownership import OwnershipError
+from natbridge.parser import parse_text
+from natbridge.routing import RouteEntry, build_plan
+from natbridge.system import InterfaceAddress
+
+
+OWNER = "0123456789abcdef0123456789abcdef"
+ADDRESS = InterfaceAddress("wan0", "192.0.2.10", 24, True)
+
+
+class NftOwnershipTests(unittest.TestCase):
+    def test_generated_rules_carry_installation_identity_on_table_and_conntrack(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        generated = generate_nft(
+            document,
+            {ADDRESS.interface: 0x12345678},
+            {ADDRESS.address: ADDRESS},
+            OWNER,
+        )
+        self.assertIn(f'comment "natbridge-owner:{OWNER}:{document.digest}"', generated)
+        self.assertIn("ct mark set 0x12345678 ct label set 0", generated)
+        self.assertIn("ct label 0 ct mark", generated)
+
+    def test_apply_refuses_same_name_foreign_table_before_running_nft(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "candidate.nft"
+            path.write_text(
+                generate_nft(document, {ADDRESS.interface: 1}, {ADDRESS.address: ADDRESS}, OWNER)
+            )
+            foreign = [
+                {"table": {"family": "ip", "name": "natbridge", "comment": "owned-by-someone-else"}}
+            ]
+            with (
+                patch("natbridge.nft.load_owner_id", return_value=OWNER),
+                patch("natbridge.nft._actual_objects", return_value=foreign),
+                patch("natbridge.nft.run") as run,
+            ):
+                with self.assertRaises(OwnershipError):
+                    apply_nft(path)
+            run.assert_not_called()
+
+    def test_remove_refuses_foreign_same_name_table(self) -> None:
+        foreign = [
+            {"table": {"family": "ip", "name": "natbridge", "comment": "foreign"}}
+        ]
+        with (
+            patch("natbridge.nft.load_owner_id", return_value=OWNER),
+            patch("natbridge.nft._actual_objects", return_value=foreign),
+            patch("natbridge.nft.run") as run,
+        ):
+            with self.assertRaises(OwnershipError):
+                remove_managed_table()
+        run.assert_not_called()
+
+
+class ConntrackOwnershipTests(unittest.TestCase):
+    def test_cleanup_selects_owner_label_and_never_mark_range(self) -> None:
+        result = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with (
+            patch("natbridge.cleanup.load_owner_id", return_value=OWNER),
+            patch("natbridge.cleanup.load_label_bit", return_value=37),
+            patch("natbridge.cleanup.run", return_value=result) as run,
+        ):
+            self.assertEqual(_clear_conntrack_state(), [])
+        run.assert_called_once_with(
+            ["/usr/sbin/conntrack", "-D", "--label", f"nb{OWNER[:16]}"],
+            check=False,
+        )
+
+
+class MarkAllocationTests(unittest.TestCase):
+    def test_new_mark_avoids_existing_masked_policy_mark(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        with (
+            patch("natbridge.routing._policy_mark_constraints", return_value=[(0xABCD0000, 0xFFFF0000)]),
+            patch("natbridge.routing.secrets.randbits", side_effect=[0xABCD1234, 0x12345678]),
+            patch("natbridge.routing.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="[]", stderr="")
+            plan = build_plan(document, {ADDRESS.address: ADDRESS})
+        self.assertEqual(plan[0].mark, 0x12345678)
+
+    def test_reload_reuses_owner_bound_mark_assignment(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        previous = [RouteEntry("wan0", 0x87654321, 20100, 12000, None)]
+        with (
+            patch("natbridge.routing._policy_mark_constraints", return_value=[]),
+            patch("natbridge.routing.secrets.randbits") as randbits,
+            patch("natbridge.routing.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="[]", stderr="")
+            plan = build_plan(document, {ADDRESS.address: ADDRESS}, previous_plan=previous)
+        randbits.assert_not_called()
+        self.assertEqual(plan[0].mark, 0x87654321)
+
+
+if __name__ == "__main__":
+    unittest.main()

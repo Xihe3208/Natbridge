@@ -11,6 +11,70 @@ case "$1" in
         install -d -m 0700 /var/lib/natbridge/rejected
         install -d -m 0700 /run/natbridge
 
+        # This random, installation-local identity is embedded in the
+        # nftables table comment and conntrack label. It is deliberately
+        # preserved across package upgrades but recreated after a purge.
+        owner_id=/var/lib/natbridge/owner-id
+        if [ ! -e "$owner_id" ]; then
+            umask 077
+            od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$owner_id"
+        fi
+        chmod 0600 "$owner_id"
+
+        # conntrack-tools resolves --label through this shared map. Claim one
+        # currently unused bit with the installation-local label name; the
+        # selected bit is persisted so reload and uninstall use the same
+        # identity.
+        label_map=/etc/xtables/connlabel.conf
+        install -d -m 0755 /etc/xtables
+        label_name=nb$(tr -d ' \n' < "$owner_id" | cut -c1-16)
+        label_bit_file=/var/lib/natbridge/owner-label-bit
+        label_bit=
+        if [ -f "$label_map" ]; then
+            label_bit=$(awk -v name="$label_name" '$2 == name { print $1; exit }' "$label_map")
+        fi
+        if [ -z "$label_bit" ]; then
+            if [ -f "$label_bit_file" ]; then
+                label_bit=$(tr -d ' \n' < "$label_bit_file")
+                case "$label_bit" in
+                    ''|*[!0-9]*) label_bit= ;;
+                    *)
+                        if [ "$label_bit" -lt 0 ] || [ "$label_bit" -ge 128 ]; then
+                            label_bit=
+                        fi
+                        ;;
+                esac
+                if [ -n "$label_bit" ] && awk -v bit="$label_bit" -v name="$label_name" \
+                    '$1 == bit && $2 == name { found=1 } END { exit !found }' "$label_map" 2>/dev/null; then
+                    :
+                elif [ -n "$label_bit" ] && ! awk -v bit="$label_bit" '$1 == bit { found=1 } END { exit found }' "$label_map" 2>/dev/null; then
+                    printf '%s %s\n' "$label_bit" "$label_name" >> "$label_map"
+                else
+                    label_bit=
+                fi
+            fi
+        fi
+        if [ -z "$label_bit" ]; then
+            start=$(od -An -N1 -tu1 /dev/urandom | tr -d ' ')
+            candidate=$((start % 128))
+            attempts=0
+            while [ "$attempts" -lt 128 ]; do
+                if ! awk -v bit="$candidate" '$1 == bit { found=1 } END { exit found }' "$label_map" 2>/dev/null; then
+                    label_bit=$candidate
+                    break
+                fi
+                candidate=$(((candidate + 1) % 128))
+                attempts=$((attempts + 1))
+            done
+            if [ -z "$label_bit" ]; then
+                echo "cannot allocate a conntrack label bit" >&2
+                exit 1
+            fi
+            printf '%s %s\n' "$label_bit" "$label_name" >> "$label_map"
+        fi
+        printf '%s\n' "$label_bit" > "$label_bit_file"
+        chmod 0600 "$label_bit_file"
+
         # dpkg can retain conffile metadata after a complete remove. Restore
         # only missing defaults on a later install; never overwrite user data.
         if [ ! -e /etc/natbridge/rules.conf ]; then

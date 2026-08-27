@@ -3,6 +3,11 @@ set -e
 
 case "$1" in
     remove|purge)
+        if [ -f /var/lib/natbridge/owner-id ] && [ -f /etc/xtables/connlabel.conf ]; then
+            owner_name=nb$(tr -d ' \n' < /var/lib/natbridge/owner-id | cut -c1-16)
+            sed -i "\\|^[[:space:]]*[0-9][0-9]*[[:space:]]*$owner_name[[:space:]]*$|d" \
+                /etc/xtables/connlabel.conf
+        fi
         if [ "${NATBRIDGE_REMOVE_KEEP_CONFIG:-0}" != 1 ]; then
             rm -rf -- /etc/natbridge /var/lib/natbridge /run/natbridge /run/natbridge-auth
         else
@@ -12,6 +17,8 @@ case "$1" in
                 /var/lib/natbridge/last-good.nft \
                 /var/lib/natbridge/applied.json \
                 /var/lib/natbridge/transaction.json \
+                /var/lib/natbridge/owner-id \
+                /var/lib/natbridge/owner-label-bit \
                 /var/lib/natbridge/generated/nftables.nft
             rm -rf -- /var/lib/natbridge/backups /var/lib/natbridge/rejected \
                 /run/natbridge /run/natbridge-auth

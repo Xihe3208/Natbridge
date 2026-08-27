@@ -7,11 +7,10 @@ import shutil
 from pathlib import Path
 
 from .nft import remove_managed_table
+from .ownership import OwnershipError, label_name, load_label_bit, load_owner_id
 from .paths import (
     AUTH_RUNTIME_DIR,
     CONFIG_DIR,
-    MARK_BASE,
-    MAX_INTERFACES,
     RUN_DIR,
     STATE_DIR,
 )
@@ -25,10 +24,6 @@ SERVICE_UNITS = (
     "natbridge.service",
 )
 CONNTRACK_PATH = "/usr/sbin/conntrack"
-MARK_MASK = "0xffffffff"
-MAX_MARKS = MAX_INTERFACES
-
-
 class CleanupError(RuntimeError):
     pass
 
@@ -73,25 +68,30 @@ def stop_services() -> list[str]:
     return errors
 
 
-def _clear_conntrack_marks() -> list[str]:
-    """Delete NATBridge-owned conntrack entries so old NAT mappings stop now."""
+def _clear_conntrack_state() -> list[str]:
+    """Delete only entries carrying this installation's conntrack label."""
     errors: list[str] = []
-    for index in range(MAX_MARKS):
-        mark = hex(MARK_BASE + index)
-        try:
-            result = run(
-                [CONNTRACK_PATH, "-D", "--mark", f"{mark}/{MARK_MASK}"],
-                check=False,
-            )
-        except FileNotFoundError:
-            # Older/manual installations may not have conntrack-tools. The
-            # nftables table and policy state are still cleaned below.
-            return errors
-        except OSError as error:
-            errors.append(f"clear conntrack mark {mark}: {error}")
-            continue
-        if result.returncode and result.stderr.strip() and "0 flow entries" not in result.stderr.lower():
-            errors.append(f"clear conntrack mark {mark}: {result.stderr.strip()}")
+    try:
+        owner_id = load_owner_id()
+        load_label_bit()
+    except OwnershipError:
+        # A pre-ownership installation has no safe way to identify its old
+        # conntrack entries. Never fall back to matching the legacy marks.
+        return errors
+    try:
+        result = run(
+            [CONNTRACK_PATH, "-D", "--label", label_name(owner_id)],
+            check=False,
+        )
+    except FileNotFoundError:
+        # Older/manual installations may not have conntrack-tools. The
+        # nftables table and policy state are still cleaned below.
+        return errors
+    except OSError as error:
+        errors.append(f"clear NATBridge conntrack state: {error}")
+        return errors
+    if result.returncode and result.stderr.strip() and "0 flow entries" not in result.stderr.lower():
+        errors.append(f"clear NATBridge conntrack state: {result.stderr.strip()}")
     return errors
 
 
@@ -99,7 +99,7 @@ def cleanup_network() -> list[str]:
     """Remove only the nftables table and policy-routing resources owned by NATBridge."""
     errors: list[str] = []
     try:
-        errors.extend(_clear_conntrack_marks())
+        errors.extend(_clear_conntrack_state())
     except Exception as error:
         errors.append(f"clear NATBridge conntrack state: {error}")
     try:

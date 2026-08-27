@@ -107,10 +107,14 @@ nat uninstall
 
 ## nftables 与策略路由
 
-只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。NATBridge 拥有 `table ip natbridge`、自己的 mark 范围、策略规则优先级和路由表范围。
-当前保留范围为 mark `0x4e00`--`0x4e63`、策略规则优先级 `12000`--`12099`、
-路由表 `20100`--`20199`。卸载只删除 NATBridge 自己的 nftables table、精确匹配
-这些 mark/priority/table 的 policy rule，并清理专用 route table；不会使用全局
+只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。NATBridge 拥有带有
+安装级随机 owner identity 的 `table ip natbridge`、动态分配且持久化的 conntrack
+mark、策略规则优先级和路由表范围。每个 DNAT conntrack 同时写入安装级 conntrack
+label；清理只按这个 label 识别 NATBridge 自己的连接，不会因为 mark 数值落在某个
+固定范围内就删除状态。策略规则优先级 `12000`--`12099`、路由表 `20100`--`20199`
+仍为 NATBridge 专用范围。卸载只删除通过 table comment owner identity 验证的
+nftables table、精确匹配这些 priority/table 的 policy rule，并清理专用 route table；
+不会使用全局
 `nft flush ruleset`、`ip rule flush` 或清空其他 route table。
 
 成功部署的 nftables 派生文件保存在 `/var/lib/natbridge/generated/nftables.nft`，不得手工编辑。使用 `nat check` 检查漂移，使用 `nat reload` 显式部署。

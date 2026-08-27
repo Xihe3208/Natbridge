@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import secrets
 
 from .model import expand_rule
 from .parser import Document
-from .paths import MARK_BASE, MAX_INTERFACES, ROUTE_TABLE_BASE, RULE_PRIORITY_BASE
+from .ownership import OwnershipError, load_owner_id
+from .paths import APPLIED_STATE_PATH, MARK_BASE, MARK_MASK, MAX_INTERFACES, ROUTE_TABLE_BASE, RULE_PRIORITY_BASE
 from .system import InterfaceAddress, run
 
 
@@ -19,7 +21,49 @@ class RouteEntry:
     onlink: bool = False
 
 
-def build_plan(document: Document, addresses: dict[str, InterfaceAddress]) -> list[RouteEntry]:
+def _number(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value, 0)
+        except ValueError:
+            return None
+    return None
+
+
+def _policy_mark_constraints() -> list[tuple[int, int]]:
+    rules = json.loads(run(["/usr/sbin/ip", "-j", "rule", "show"]).stdout)
+    constraints: list[tuple[int, int]] = []
+    for rule in rules:
+        mark = _number(rule.get("fwmark"))
+        if mark is None:
+            continue
+        mask = _number(rule.get("fwmask"))
+        constraints.append((mark, MARK_MASK if mask is None else mask))
+    return constraints
+
+
+def _mark_is_available(mark: int, constraints: list[tuple[int, int]]) -> bool:
+    return mark != 0 and all((mark & mask) != (used & mask) for used, mask in constraints)
+
+
+def _allocate_mark(used: set[int], constraints: list[tuple[int, int]]) -> int:
+    # A random full-width mark makes accidental overlap with another policy
+    # owner extremely unlikely.  Existing policy rules are still checked for
+    # masked overlaps before a mark is accepted.
+    for _ in range(128):
+        candidate = secrets.randbits(32)
+        if candidate not in used and _mark_is_available(candidate, constraints):
+            return candidate
+    raise ValueError("unable to allocate an unused conntrack mark")
+
+
+def build_plan(
+    document: Document,
+    addresses: dict[str, InterfaceAddress],
+    previous_plan: list[RouteEntry] | None = None,
+) -> list[RouteEntry]:
     interfaces = sorted(
         {
             addresses[rule.public_ip].interface
@@ -30,6 +74,13 @@ def build_plan(document: Document, addresses: dict[str, InterfaceAddress]) -> li
     )
     if len(interfaces) > MAX_INTERFACES:
         raise ValueError(f"at most {MAX_INTERFACES} forwarding interfaces are supported")
+    previous_marks = {
+        entry.interface: entry.mark
+        for entry in (previous_plan or [])
+        if entry.mark != 0
+    }
+    constraints = _policy_mark_constraints()
+    used: set[int] = set()
     plan: list[RouteEntry] = []
     for index, interface in enumerate(interfaces):
         routes = run(
@@ -46,27 +97,39 @@ def build_plan(document: Document, addresses: dict[str, InterfaceAddress]) -> li
         plan.append(
             RouteEntry(
                 interface=interface,
-                mark=MARK_BASE + index,
+                mark=(
+                    previous_marks[interface]
+                    if interface in previous_marks
+                    and previous_marks[interface] not in used
+                    else _allocate_mark(used, constraints)
+                ),
                 table=ROUTE_TABLE_BASE + index,
                 priority=RULE_PRIORITY_BASE + index,
                 gateway=gateway,
                 onlink=onlink,
             )
         )
-    _prevalidate_reserved_slots()
+        used.add(plan[-1].mark)
+    _prevalidate_reserved_slots(previous_plan)
     return plan
 
 
-def _prevalidate_reserved_slots() -> None:
+def _prevalidate_reserved_slots(previous_plan: list[RouteEntry] | None = None) -> None:
     result = run(["/usr/sbin/ip", "-j", "rule", "show"])
     rules = json.loads(result.stdout)
+    previous_by_priority = {
+        entry.priority: (entry.mark, entry.table)
+        for entry in (previous_plan or [])
+    }
     for rule in rules:
         priority = rule.get("priority")
         if not isinstance(priority, int) or not RULE_PRIORITY_BASE <= priority < RULE_PRIORITY_BASE + MAX_INTERFACES:
             continue
         index = priority - RULE_PRIORITY_BASE
         expected_table = str(ROUTE_TABLE_BASE + index)
-        expected_mark = hex(MARK_BASE + index)
+        expected = previous_by_priority.get(priority)
+        expected_mark = hex(expected[0]) if expected else hex(MARK_BASE + index)
+        expected_table = str(expected[1]) if expected else expected_table
         if str(rule.get("table")) != expected_table or rule.get("fwmark") != expected_mark:
             raise ValueError(f"policy rule priority {priority} is already used by another owner")
 
@@ -75,34 +138,61 @@ def marks(plan: list[RouteEntry]) -> dict[str, int]:
     return {entry.interface: entry.mark for entry in plan}
 
 
-def cleanup_owned() -> None:
-    for index in range(MAX_INTERFACES):
-        priority = RULE_PRIORITY_BASE + index
-        table = ROUTE_TABLE_BASE + index
-        mark = MARK_BASE + index
+def _saved_plan() -> list[RouteEntry] | None:
+    try:
+        state = json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
+        owner_id = load_owner_id()
+    except (FileNotFoundError, json.JSONDecodeError, OSError, OwnershipError):
+        return None
+    if state.get("owner_id") != owner_id or not isinstance(state.get("routing"), list):
+        return None
+    try:
+        return deserialize_plan(state["routing"])
+    except (TypeError, KeyError):
+        return None
+
+
+def cleanup_owned(plan: list[RouteEntry] | None = None) -> None:
+    entries = plan
+    if entries is None:
+        entries = _saved_plan()
+    if entries is None:
+        # Compatibility path for installations created before dynamic mark
+        # ownership existed. It is used only when no owner-bound plan exists.
+        entries = [
+            RouteEntry(
+                interface="",
+                mark=MARK_BASE + index,
+                table=ROUTE_TABLE_BASE + index,
+                priority=RULE_PRIORITY_BASE + index,
+                gateway=None,
+            )
+            for index in range(MAX_INTERFACES)
+        ]
+    for entry in entries:
         while run(
             [
                 "/usr/sbin/ip",
                 "rule",
                 "del",
                 "pref",
-                str(priority),
+                str(entry.priority),
                 "fwmark",
-                f"{hex(mark)}/0xffffffff",
+                f"{hex(entry.mark)}/0xffffffff",
                 "lookup",
-                str(table),
+                str(entry.table),
             ],
             check=False,
         ).returncode == 0:
             pass
         run(
-            ["/usr/sbin/ip", "route", "flush", "table", str(table)],
+            ["/usr/sbin/ip", "route", "flush", "table", str(entry.table)],
             check=False,
         )
 
 
-def apply_plan(plan: list[RouteEntry]) -> None:
-    cleanup_owned()
+def apply_plan(plan: list[RouteEntry], previous_plan: list[RouteEntry] | None = None) -> None:
+    cleanup_owned(previous_plan)
     try:
         main_routes = _main_routes()
         for entry in plan:
@@ -142,7 +232,7 @@ def apply_plan(plan: list[RouteEntry]) -> None:
                 ]
             )
     except Exception:
-        cleanup_owned()
+        cleanup_owned(plan)
         raise
 
 
