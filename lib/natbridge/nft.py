@@ -28,7 +28,7 @@ def generate_nft(document: Document, interface_marks: dict[str, int], ip_interfa
     if owned_marks:
         mark_set = ", ".join(hex(mark) for mark in owned_marks)
         lines.append(
-            f"        ct mark {{ {mark_set} }} meta mark set ct mark "
+            f"        ct direction reply ct mark {{ {mark_set} }} meta mark set ct mark "
             f"comment {_quoted('natbridge:restore-mark')}"
         )
     lines.extend(

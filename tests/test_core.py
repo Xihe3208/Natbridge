@@ -124,6 +124,7 @@ class GenerationTests(unittest.TestCase):
         self.assertIn("tcp dport 20001", generated)
         self.assertIn("udp dport 20002", generated)
         self.assertIn("ct mark { 0x4e00 } masquerade", generated)
+        self.assertIn("ct direction reply", generated)
 
     def test_runtime_drift_detects_same_count_different_target(self) -> None:
         document = parse_text(
