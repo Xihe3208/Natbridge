@@ -23,8 +23,18 @@ class AlwaysAuthenticated:
         return True
 
 
+class NeverAuthenticated:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str | None, str]] = []
+
+    def is_authenticated(self, cookie: str | None, client_ip: str) -> bool:
+        self.calls.append((cookie, client_ip))
+        return False
+
+
 class NoopTemplates:
-    pass
+    def render_login(self, _error: str = "") -> bytes:
+        return b"login"
 
 
 class GatewayIntegrationTest(unittest.TestCase):
@@ -46,7 +56,7 @@ class GatewayIntegrationTest(unittest.TestCase):
         self.start_server(self.upstream)
         return self.upstream.server_port
 
-    def start_gateway(self, upstream_port: int) -> int:
+    def start_gateway(self, upstream_port: int, auth: object | None = None) -> int:
         config = GatewayConfig(
             cookie_name="NATBridgeAccess",
             login_path="/auth/login",
@@ -58,7 +68,9 @@ class GatewayIntegrationTest(unittest.TestCase):
             upstream_host="127.0.0.1",
             upstream_port=upstream_port,
         )
-        handler = create_handler(config, AlwaysAuthenticated(), NoopTemplates())
+        handler = create_handler(
+            config, auth if auth is not None else AlwaysAuthenticated(), NoopTemplates()
+        )
         self.gateway = QuietHTTPServer(("127.0.0.1", 0), handler)
         self.start_server(self.gateway)
         return self.gateway.server_port
@@ -257,6 +269,158 @@ class GatewayIntegrationTest(unittest.TestCase):
         response = connection.getresponse()
         self.assertEqual(response.status, HTTPStatus.OK)
         self.assertEqual(response.read(), b"accepted")
+        connection.close()
+
+    def test_known_and_extended_methods_are_forwarded_unchanged(self) -> None:
+        received: list[dict[str, object]] = []
+
+        class MethodHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def _capture(self) -> None:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(content_length) if content_length else b""
+                received.append(
+                    {
+                        "method": self.command,
+                        "path": self.path,
+                        "body": body,
+                        "content_type": self.headers.get("Content-Type"),
+                        "depth": self.headers.get("Depth"),
+                        "destination": self.headers.get("Destination"),
+                        "test_header": self.headers.get("X-Test-Header"),
+                        "origin": self.headers.get("Origin"),
+                        "access_request_method": self.headers.get("Access-Control-Request-Method"),
+                        "access_request_headers": self.headers.get("Access-Control-Request-Headers"),
+                    }
+                )
+                response_body = f"{self.command}:ok".encode()
+                status = HTTPStatus.NO_CONTENT if self.command == "OPTIONS" else HTTPStatus.OK
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(response_body)))
+                if self.command == "OPTIONS":
+                    self.send_header("Access-Control-Allow-Origin", "https://client.example")
+                    self.send_header("Access-Control-Allow-Methods", "POST, PUT, PATCH")
+                    self.send_header("Access-Control-Allow-Headers", "X-Test-Header, Content-Type")
+                self.end_headers()
+                if self.command != "HEAD" and status != HTTPStatus.NO_CONTENT:
+                    self.wfile.write(response_body)
+
+            def do_GET(self) -> None:
+                self._capture()
+
+            def do_HEAD(self) -> None:
+                self._capture()
+
+            def do_POST(self) -> None:
+                self._capture()
+
+            def do_OPTIONS(self) -> None:
+                self._capture()
+
+            def do_PROPFIND(self) -> None:
+                self._capture()
+
+            def do_MKCOL(self) -> None:
+                self._capture()
+
+            def do_COPY(self) -> None:
+                self._capture()
+
+            def do_MOVE(self) -> None:
+                self._capture()
+
+        upstream_port = self.start_upstream(MethodHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        requests = [
+            ("GET", "/get", None, {}),
+            ("HEAD", "/head", None, {}),
+            ("POST", "/post", b"post body", {"Content-Type": "text/plain", "X-Test-Header": "post-value"}),
+            (
+                "OPTIONS",
+                "/api",
+                None,
+                {
+                    "Origin": "https://client.example",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "X-Test-Header, Content-Type",
+                },
+            ),
+            ("PROPFIND", "/dav/item", b"<propfind />", {"Content-Type": "application/xml", "Depth": "1"}),
+            ("MKCOL", "/dav/new", None, {}),
+            ("COPY", "/dav/source", None, {"Destination": "/dav/destination"}),
+            ("MOVE", "/dav/source", None, {"Destination": "/dav/destination"}),
+        ]
+        for method, path, body, headers in requests:
+            with self.subTest(method=method):
+                connection = http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=3)
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, HTTPStatus.NO_CONTENT if method == "OPTIONS" else HTTPStatus.OK)
+                if method == "OPTIONS":
+                    self.assertEqual(response.getheader("Access-Control-Allow-Origin"), "https://client.example")
+                    self.assertEqual(response.getheader("Access-Control-Allow-Methods"), "POST, PUT, PATCH")
+                    self.assertEqual(response.getheader("Access-Control-Allow-Headers"), "X-Test-Header, Content-Type")
+                expected_body = b"" if method in {"HEAD", "OPTIONS"} else f"{method}:ok".encode()
+                self.assertEqual(response.read(), expected_body)
+                connection.close()
+
+        self.assertEqual([request["method"] for request in received], [request[0] for request in requests])
+        self.assertEqual(received[2]["body"], b"post body")
+        self.assertEqual(received[4]["body"], b"<propfind />")
+        self.assertEqual(received[4]["depth"], "1")
+        self.assertEqual(received[6]["destination"], "/dav/destination")
+        self.assertEqual(received[3]["origin"], "https://client.example")
+        self.assertEqual(received[3]["access_request_method"], "POST")
+        self.assertEqual(received[3]["access_request_headers"], "X-Test-Header, Content-Type")
+
+    def test_unknown_method_still_requires_authentication(self) -> None:
+        upstream_received = threading.Event()
+
+        class OptionsHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_OPTIONS(self) -> None:
+                upstream_received.set()
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.end_headers()
+
+        authenticator = NeverAuthenticated()
+        upstream_port = self.start_upstream(OptionsHandler)
+        gateway_port = self.start_gateway(upstream_port, authenticator)
+        connection = http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=3)
+        connection.request("OPTIONS", "/private", headers={"Origin": "https://client.example"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, HTTPStatus.UNAUTHORIZED)
+        self.assertEqual(response.read(), b"login")
+        self.assertEqual(len(authenticator.calls), 1)
+        self.assertFalse(upstream_received.is_set())
+        connection.close()
+
+    def test_connect_is_rejected_after_authentication_without_upstream_tunnel(self) -> None:
+        upstream_received = threading.Event()
+
+        class ConnectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_CONNECT(self) -> None:
+                upstream_received.set()
+                self.send_response(HTTPStatus.OK)
+                self.end_headers()
+
+        upstream_port = self.start_upstream(ConnectHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        connection = http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=3)
+        connection.request("CONNECT", "private.example:443")
+        response = connection.getresponse()
+        self.assertEqual(response.status, HTTPStatus.METHOD_NOT_ALLOWED)
+        response.read()
+        self.assertFalse(upstream_received.is_set())
         connection.close()
 
     def test_chunked_upstream_is_decoded_and_reframed(self) -> None:

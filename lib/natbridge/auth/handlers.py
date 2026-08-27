@@ -33,6 +33,19 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
         def log_message(self, format_string: str, *args: object) -> None:
             print(f"{self.client_address[0]} - {format_string % args}", flush=True)
 
+        def __getattr__(self, name: str):
+            """Route otherwise-unknown HTTP methods through the gateway.
+
+            BaseHTTPRequestHandler dispatches requests by looking up
+            ``do_<METHOD>`` and emits 501 when that attribute is missing.
+            Returning the common handler for that lookup keeps the gateway
+            independent of a fixed method allow-list while preserving the
+            standard request parser and lifecycle.
+            """
+            if name.startswith("do_") and len(name) > len("do_"):
+                return self._handle_request
+            raise AttributeError(name)
+
         def do_GET(self) -> None:
             if self._serve_static():
                 return
@@ -56,6 +69,9 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
             self._handle_request()
 
         def do_PATCH(self) -> None:
+            self._handle_request()
+
+        def do_CONNECT(self) -> None:
             self._handle_request()
 
         def _serve_static(self, head_only: bool = False) -> bool:
@@ -117,6 +133,9 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
         def _handle_request(self) -> None:
             if not auth.is_authenticated(self.headers.get("Cookie"), self.client_address[0]):
                 self._show_login()
+                return
+            if self.command == "CONNECT":
+                self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "CONNECT is not supported")
                 return
             self._proxy()
 
