@@ -20,7 +20,9 @@ if __name__ == "__main__":
     active_config = Path(
         os.environ.get("NATBRIDGE_ACTIVE_CONFIG", "/var/lib/natbridge/active.conf")
     )
-    configs = load_gateway_configs(active_config)
+    # A fresh installation has no successfully applied configuration yet.
+    # Keep the authentication service healthy until the first explicit reload.
+    configs = load_gateway_configs(active_config) if active_config.exists() else []
     authenticator = Authenticator(AUTH_CONFIG)
     templates = LoginTemplates(AUTH_CONFIG)
     servers: list[ThreadingHTTPServer] = []

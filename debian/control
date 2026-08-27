@@ -1,0 +1,14 @@
+Source: natbridge
+Section: net
+Priority: optional
+Maintainer: NATBridge Maintainers <natbridge-maintainers@example.invalid>
+Standards-Version: 4.7.0
+Build-Depends: debhelper-compat (= 13)
+Rules-Requires-Root: no
+
+Package: natbridge
+Architecture: amd64
+Depends: ${misc:Depends}, python3 (>= 3.10), iproute2, nftables, systemd
+Description: configuration-driven IPv4 NAT and authenticated gateway
+ NATBridge manages IPv4 port forwarding with nftables, policy routing,
+ and an optional authenticated HTTP gateway.

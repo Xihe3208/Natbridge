@@ -11,6 +11,13 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+debian/.debhelper/
+debian/natbridge/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+debian/*.debhelper
 
 # Local/runtime state must never enter the source repository
 .env

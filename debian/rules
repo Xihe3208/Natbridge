@@ -1,0 +1,17 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_fixperms:
+	dh_fixperms
+	chmod 0640 debian/natbridge/etc/natbridge/rules.conf
+	chmod 0700 debian/natbridge/var/lib/natbridge/auth
+	chmod 0700 debian/natbridge/var/lib/natbridge/backups
+	chmod 0700 debian/natbridge/var/lib/natbridge/rejected
+	chmod 0755 debian/natbridge/var/lib/natbridge/generated
+
+override_dh_install:
+	dh_install
+	find debian/natbridge -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+	find debian/natbridge -type d -name __pycache__ -empty -delete

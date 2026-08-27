@@ -1,5 +1,6 @@
 [Unit]
 Description=Restore the last successfully applied NAT state
+Documentation=file:///opt/natbridge/README.md
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/var/lib/natbridge/applied.json

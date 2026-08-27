@@ -1,5 +1,6 @@
 [Unit]
 Description=NATBridge authenticated HTTP gateway
+Documentation=file:///opt/natbridge/README.md
 After=network-online.target
 Wants=network-online.target
 
@@ -14,6 +15,8 @@ ProtectHome=true
 ProtectSystem=full
 StateDirectory=natbridge
 StateDirectoryMode=0700
+RuntimeDirectory=natbridge
+RuntimeDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

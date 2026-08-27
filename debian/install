@@ -1,0 +1,10 @@
+app/* opt/natbridge/app
+lib opt/natbridge
+web opt/natbridge
+VERSION opt/natbridge
+README.md opt/natbridge
+THIRD-PARTY-NOTICES.md opt/natbridge
+systemd/*.service usr/lib/systemd/system
+systemd/*.timer usr/lib/systemd/system
+debian/rules.conf etc/natbridge
+debian/natbridge.conf etc/natbridge

@@ -1,0 +1,6 @@
+etc/natbridge
+var/lib/natbridge
+var/lib/natbridge/auth
+var/lib/natbridge/generated
+var/lib/natbridge/backups
+var/lib/natbridge/rejected

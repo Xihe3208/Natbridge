@@ -30,6 +30,17 @@ from .routing import deserialize_plan
 from .validate import validate_document
 
 
+VERSION_PATH = Path("/opt/natbridge/VERSION")
+
+
+def _version_text() -> str:
+    try:
+        version = VERSION_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        version = "unknown"
+    return f"NATBridge {version}"
+
+
 def _rule_from_text(text: str) -> Rule:
     expanded = text.strip()
     if "protocol:" not in expanded.lower():
@@ -506,6 +517,7 @@ def command_reconcile(_: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nat", description="NATBridge configuration-driven NAT manager")
+    parser.add_argument("--version", action="version", version=_version_text())
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="list configured mappings").set_defaults(func=command_list)
 

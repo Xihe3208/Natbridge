@@ -1,0 +1,5 @@
+natbridge (0.1.0) unstable; urgency=medium
+
+  * Package NATBridge for Debian.
+
+ -- NATBridge Maintainers <natbridge-maintainers@example.invalid>  Thu, 27 Aug 2026 00:00:00 +0800

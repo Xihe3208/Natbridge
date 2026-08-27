@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        install -d -m 0755 /etc/natbridge
+        install -d -m 0700 /var/lib/natbridge
+        install -d -m 0700 /var/lib/natbridge/auth
+        install -d -m 0755 /var/lib/natbridge/generated
+        install -d -m 0700 /var/lib/natbridge/backups
+        install -d -m 0700 /var/lib/natbridge/rejected
+        install -d -m 0700 /run/natbridge
+
+        secret=/var/lib/natbridge/auth/secret
+        if [ ! -e "$secret" ]; then
+            umask 077
+            dd if=/dev/urandom of="$secret" bs=32 count=1 status=none
+        fi
+        chmod 0600 "$secret"
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

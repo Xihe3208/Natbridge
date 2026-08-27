@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: NATBridge
+Source: local source repository
+
+Files: *
+Copyright: Copyright notice not stated in upstream source.
+License: unknown
+ The upstream repository does not declare a single project-wide license.
+ Third-party licensing and copyright information is included in
+ THIRD-PARTY-NOTICES.md and is installed with the package.

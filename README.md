@@ -22,8 +22,8 @@ NATBridge 是配置驱动的 IPv4 端口转发管理器。正式命令为 `nat`�
 /etc/natbridge/natbridge.conf      # 认证及全局配置
 /var/lib/natbridge/                # active、last-good、备份、rejected 和认证密钥
 /run/natbridge/                    # 锁和事务候选临时文件
-/usr/local/bin/nat                 # 指向 /opt/natbridge/app/nat
-/etc/systemd/system/natbridge*.service
+/usr/bin/nat                      # 指向 /opt/natbridge/app/nat（Debian 包）
+/lib/systemd/system/natbridge*    # Debian 包安装的 systemd unit
 ```
 
 程序升级或替换 `/opt/natbridge` 不得删除 `/etc/natbridge` 与 `/var/lib/natbridge`。
@@ -122,3 +122,36 @@ systemd-analyze verify /opt/natbridge/systemd/*
 ## Git
 
 NATBridge 主仓库位于 `/opt/natbridge`。历史中的 NAT 核心、认证组件和旧入口仓库提交均作为本仓库可达提交保留；正式开发只使用这一套工作树。
+
+## Debian package 部署
+
+在 Debian 13 amd64 上构建安装包：
+
+```bash
+./build-deb.sh
+apt install ./dist/natbridge_0.1.0_amd64.deb
+```
+
+安装后可直接使用：
+
+```bash
+nat --version
+nat list
+nat status
+```
+
+后续版本使用对应的包文件升级，例如：
+
+```bash
+apt install ./natbridge_0.1.1_amd64.deb
+```
+
+卸载软件但保留配置和运行数据：
+
+```bash
+apt remove natbridge
+```
+
+`apt purge natbridge` 会移除 Debian 管理的配置文件；`/var/lib/natbridge/` 中的认证 secret、已部署状态、备份和 rejected 数据不会由本包的卸载脚本主动删除。重新安装时，已有配置、secret 和运行数据会保留。
+
+首次安装会创建空的 `/etc/natbridge/rules.conf`、安全默认的 `/etc/natbridge/natbridge.conf`，以及 `/var/lib/natbridge/` 下的认证、生成文件、备份和 rejected 目录。不会预置真实 NAT 规则；认证 secret 在缺失时生成并保持 `0600` 权限。`natbridge-auth.service` 和 `natbridge-reconcile.timer` 默认启用，`natbridge.service` 是按需执行的 oneshot 恢复单元。
