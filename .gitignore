@@ -30,7 +30,24 @@ debian/*.debhelper
 *.rejected
 *.key
 *.pem
+*.secret
+*.token
+credentials.*
+*.credentials
+*.p12
+*.pfx
+id_*
+.ssh/
+**/.ssh/
 secret
 backups/
 rejected/
 state/
+
+# Machine-local runtime paths (the real /root/.ssh and /run/natbridge
+# are outside this repository and must never be copied into it)
+/run/natbridge/
+/var/lib/natbridge/
+/var/log/natbridge/
+runtime/
+tmp/

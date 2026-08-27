@@ -125,25 +125,40 @@ NATBridge 主仓库位于 `/opt/natbridge`。历史中的 NAT 核心、认证组
 
 ## Debian package 部署
 
-在 Debian 13 amd64 上构建安装包：
+NATBridge 当前发布目标为 Debian 13 amd64。新机器可以从 GitHub clone 后按以下步骤安装：
 
 ```bash
+sudo apt update
+sudo apt install --no-install-recommends debhelper-compat dpkg-dev git iproute2 nftables procps python3 systemd
+sudo git clone git@github.com:<GitHub用户名>/natbridge.git /opt/natbridge
+cd /opt/natbridge
 ./build-deb.sh
-apt install ./dist/natbridge_0.1.0_amd64.deb
+sudo apt install ./dist/natbridge_0.1.1_amd64.deb
 ```
+
+如果仓库已经 clone 到 `/opt/natbridge`，从 `cd /opt/natbridge` 开始即可。构建脚本会校验 `VERSION` 与 Debian changelog 一致，并生成 `dist/SHA256SUMS`。
 
 安装后可直接使用：
 
 ```bash
 nat --version
-nat list
-nat status
+sudo nat list
+sudo nat status
+```
+
+配置端口映射后，使用 `nat check` 检查，使用 `nat reload` 显式部署。需要网页密码认证的规则使用 `pw:y`（只支持 HTTP over TCP），再运行 `sudo nat passwd` 设置认证密码；认证密钥由安装脚本生成并保存在 `/var/lib/natbridge/auth/secret`，不会进入 Git 仓库。
+
+### 手工构建 `.deb`
+
+```bash
+./build-deb.sh
+sudo apt install ./dist/natbridge_0.1.1_amd64.deb
 ```
 
 后续版本使用对应的包文件升级，例如：
 
 ```bash
-apt install ./natbridge_0.1.1_amd64.deb
+sudo apt install ./dist/natbridge_0.1.1_amd64.deb
 ```
 
 卸载软件但保留配置和运行数据：
