@@ -1,19 +1,51 @@
 #!/usr/bin/python3
 """Entrypoint for the public NoFRP0 authenticated HTTP gateway."""
 
+import os
+import signal
 import sys
+import threading
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 sys.path.insert(0, "/usr/local/lib")
 
 from nofrp0_auth_gateway.auth import Authenticator
-from nofrp0_auth_gateway.config import CONFIG
+from nofrp0_auth_gateway.config import AUTH_CONFIG, load_gateway_configs
 from nofrp0_auth_gateway.handlers import create_handler
 from nofrp0_auth_gateway.templates import LoginTemplates
 
 
 if __name__ == "__main__":
-    authenticator = Authenticator(CONFIG)
-    templates = LoginTemplates(CONFIG)
-    handler = create_handler(CONFIG, authenticator, templates)
-    ThreadingHTTPServer((CONFIG.listen_address, CONFIG.listen_port), handler).serve_forever()
+    active_config = Path(
+        os.environ.get("NAT_FORWARD_ACTIVE_CONFIG", "/var/lib/nat-forward/active.conf")
+    )
+    configs = load_gateway_configs(active_config)
+    authenticator = Authenticator(AUTH_CONFIG)
+    templates = LoginTemplates(AUTH_CONFIG)
+    servers: list[ThreadingHTTPServer] = []
+    threads: list[threading.Thread] = []
+    stopping = threading.Event()
+
+    def stop(_signum: int, _frame: object) -> None:
+        stopping.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        for config in configs:
+            handler = create_handler(config, authenticator, templates)
+            server = ThreadingHTTPServer((config.listen_address, config.listen_port), handler)
+            servers.append(server)
+        for server in servers:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            threads.append(thread)
+        while not stopping.wait(1):
+            pass
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+        for thread in threads:
+            thread.join(timeout=5)
