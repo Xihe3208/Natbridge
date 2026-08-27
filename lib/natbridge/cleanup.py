@@ -11,6 +11,8 @@ from .ownership import OwnershipError, label_name, load_label_bit, load_owner_id
 from .paths import (
     AUTH_RUNTIME_DIR,
     CONFIG_DIR,
+    OWNER_ID_PATH,
+    OWNER_LABEL_BIT_PATH,
     RUN_DIR,
     STATE_DIR,
 )
@@ -125,7 +127,7 @@ def _remove_children_except(directory: Path, preserved: set[Path]) -> None:
             child.unlink(missing_ok=True)
 
 
-def remove_runtime_data(*, keep_configuration: bool) -> None:
+def remove_runtime_data(*, keep_configuration: bool, preserve_ownership: bool = False) -> None:
     """Remove generated/transaction/runtime data, optionally preserving config and secret."""
     if RUN_DIR.exists():
         shutil.rmtree(RUN_DIR)
@@ -136,7 +138,15 @@ def remove_runtime_data(*, keep_configuration: bool) -> None:
         if CONFIG_DIR.exists():
             shutil.rmtree(CONFIG_DIR)
         if STATE_DIR.exists():
-            shutil.rmtree(STATE_DIR)
+            if preserve_ownership:
+                for child in list(STATE_DIR.iterdir()):
+                    if child not in {OWNER_ID_PATH, OWNER_LABEL_BIT_PATH}:
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child)
+                        else:
+                            child.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(STATE_DIR)
         return
 
     # rules.conf and natbridge.conf are the only persistent configuration
@@ -147,7 +157,9 @@ def remove_runtime_data(*, keep_configuration: bool) -> None:
         auth_dir = secret.parent
         _remove_children_except(auth_dir, {secret})
         for child in list(STATE_DIR.iterdir()):
-            if child != auth_dir:
+            if child != auth_dir and not (
+                preserve_ownership and child in {OWNER_ID_PATH, OWNER_LABEL_BIT_PATH}
+            ):
                 if child.is_dir() and not child.is_symlink():
                     shutil.rmtree(child)
                 else:
@@ -162,7 +174,10 @@ def cleanup_for_uninstall(*, keep_configuration: bool) -> None:
     errors.extend(cleanup_network())
     if errors:
         raise CleanupError("NATBridge cleanup failed:\n" + "\n".join(errors))
-    remove_runtime_data(keep_configuration=keep_configuration)
+    # Keep the owner identity until the package's postrm removes its
+    # conntrack-label map entry. This also lets dpkg invoke prerm cleanup a
+    # second time without losing the identity needed for ownership checks.
+    remove_runtime_data(keep_configuration=keep_configuration, preserve_ownership=True)
 
 
 def main(argv: list[str] | None = None) -> int:

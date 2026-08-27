@@ -71,6 +71,29 @@ class UninstallCliTests(unittest.TestCase):
 
 
 class RuntimeDataCleanupTests(unittest.TestCase):
+    def test_uninstall_cleanup_preserves_ownership_until_postrm(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / "var" / "lib" / "natbridge"
+            state.mkdir(parents=True)
+            owner_id = state / "owner-id"
+            label_bit = state / "owner-label-bit"
+            owner_id.write_text("owner\n")
+            label_bit.write_text("7\n")
+            (state / "active.conf").write_text("runtime\n")
+            with (
+                patch("natbridge.cleanup.CONFIG_DIR", root / "etc" / "natbridge"),
+                patch("natbridge.cleanup.STATE_DIR", state),
+                patch("natbridge.cleanup.OWNER_ID_PATH", owner_id),
+                patch("natbridge.cleanup.OWNER_LABEL_BIT_PATH", label_bit),
+                patch("natbridge.cleanup.RUN_DIR", root / "run" / "natbridge"),
+                patch("natbridge.cleanup.AUTH_RUNTIME_DIR", root / "run" / "natbridge-auth"),
+            ):
+                remove_runtime_data(keep_configuration=False, preserve_ownership=True)
+            self.assertEqual(owner_id.read_text(), "owner\n")
+            self.assertEqual(label_bit.read_text(), "7\n")
+            self.assertFalse((state / "active.conf").exists())
+
     def test_keep_configuration_preserves_only_config_and_secret(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

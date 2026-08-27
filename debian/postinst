@@ -59,7 +59,7 @@ case "$1" in
             candidate=$((start % 128))
             attempts=0
             while [ "$attempts" -lt 128 ]; do
-                if ! awk -v bit="$candidate" '$1 == bit { found=1 } END { exit found }' "$label_map" 2>/dev/null; then
+                if awk -v bit="$candidate" '$1 == bit { found=1 } END { exit found }' "$label_map" 2>/dev/null; then
                     label_bit=$candidate
                     break
                 fi
