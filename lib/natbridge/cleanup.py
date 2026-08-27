@@ -17,7 +17,7 @@ from .paths import (
     STATE_DIR,
 )
 from .routing import cleanup_owned, saved_routing_state
-from .system import run
+from .system import run, sync_ipv4_forwarding
 
 
 SERVICE_UNITS = (
@@ -125,6 +125,12 @@ def cleanup_network() -> list[str]:
         cleanup_owned(legacy_plan=legacy_plan, owned_routes=legacy_routes)
     except Exception as error:
         errors.append(f"remove NATBridge policy routing: {error}")
+    try:
+        # This releases only a forwarding change recorded as NATBridge-owned;
+        # it never forces an administrator's pre-existing 1 back to 0.
+        sync_ipv4_forwarding(required=False)
+    except Exception as error:
+        errors.append(f"remove NATBridge IPv4 forwarding state: {error}")
     return errors
 
 

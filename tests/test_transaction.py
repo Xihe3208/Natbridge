@@ -14,6 +14,8 @@ from natbridge.validate import ValidationReport
 
 OLD = "1.1.1.1:20000 -> 10.0.0.100:80 protocol:tcp pw:y\n"
 NEW = "1.1.1.1:20001 -> 10.0.0.101:88 protocol:tcp pw:y\n"
+OLD_DIRECT = "1.1.1.1:20000 -> 10.0.0.100:80 protocol:tcp pw:n\n"
+NEW_AUTH = "1.1.1.1:20001 -> 10.0.0.101:88 protocol:tcp pw:y\n"
 
 
 class TransactionTests(unittest.TestCase):
@@ -81,6 +83,37 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(directives.get("RuntimeDirectory"), "natbridge-auth")
         self.assertNotEqual(directives.get("RuntimeDirectory"), "natbridge")
 
+    def test_forwarding_is_not_unconditionally_enabled_by_service_or_package(self) -> None:
+        root = Path(__file__).parents[1]
+        service = (root / "systemd" / "natbridge.service").read_text(encoding="utf-8")
+        postinst = (root / "debian" / "postinst").read_text(encoding="utf-8")
+        install = (root / "debian" / "install").read_text(encoding="utf-8")
+        self.assertNotIn("ExecStartPre=/usr/sbin/sysctl -w net.ipv4.ip_forward=1", service)
+        self.assertNotIn("/usr/sbin/sysctl -w net.ipv4.ip_forward=1", postinst)
+        self.assertNotIn("99-natbridge-ip-forward.conf", install)
+
+    def test_restore_path_reconciles_forwarding_with_last_good_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            paths = self._paths(root)
+            self._initialize(paths)
+            self._patch_paths(stack, paths)
+            candidate = parse_text(
+                "1.1.1.1:20001 -> 10.0.0.101:88 protocol:tcp pw:n\n"
+            )
+            prepared = Prepared(candidate, ValidationReport(), [], "new nft\n", root / "candidate.nft")
+            prepared.nft_path.write_text(prepared.nft_text)
+            stack.enter_context(patch("natbridge.transaction.prepare", return_value=prepared))
+            stack.enter_context(patch("natbridge.transaction._restart_auth"))
+            stack.enter_context(patch("natbridge.transaction.apply_plan"))
+            stack.enter_context(patch("natbridge.transaction.apply_nft"))
+            stack.enter_context(patch("natbridge.transaction.verify_runtime", return_value=[]))
+            sync = stack.enter_context(patch("natbridge.transaction.sync_ipv4_forwarding"))
+
+            commit(candidate, config_already_written=False)
+
+            sync.assert_called_once_with(required=True)
+
     def test_apply_failure_restores_last_good(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary)
@@ -109,6 +142,41 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(paths["ACTIVE_CONFIG_PATH"].read_text(), OLD)
             self.assertEqual(len(list(paths["BACKUP_DIR"].glob("rules.conf.*"))), 0)
             self.assertEqual(len(list(paths["REJECTED_DIR"].glob("*.rejected"))), 1)
+
+    def test_apply_failure_restores_forwarding_ownership_for_last_good(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            paths = self._paths(root)
+            for name in ("CONFIG_PATH", "ACTIVE_CONFIG_PATH", "LAST_GOOD_PATH"):
+                paths[name].parent.mkdir(parents=True, exist_ok=True)
+                paths[name].write_text(OLD_DIRECT)
+            paths["LAST_GOOD_NFT_PATH"].write_text("old nft\n")
+            paths["APPLIED_STATE_PATH"].write_text(
+                json.dumps({"digest": parse_text(OLD_DIRECT).digest, "routing": []})
+            )
+            self._patch_paths(stack, paths)
+            staged = root / "candidate.nft"
+            staged.write_text("new nft\n")
+            candidate = parse_text(NEW_AUTH)
+            prepared = Prepared(candidate, ValidationReport(), [], "new nft\n", staged)
+            stack.enter_context(patch("natbridge.transaction.prepare", return_value=prepared))
+            stack.enter_context(patch("natbridge.transaction._restart_auth"))
+            stack.enter_context(patch("natbridge.transaction.apply_plan"))
+            def fail_candidate(path: Path) -> None:
+                if path == staged:
+                    raise RuntimeError("nft failed")
+
+            stack.enter_context(patch("natbridge.transaction.apply_nft", side_effect=fail_candidate))
+            stack.enter_context(patch("natbridge.transaction.verify_runtime", return_value=[]))
+            sync = stack.enter_context(patch("natbridge.transaction.sync_ipv4_forwarding"))
+
+            with self.assertRaisesRegex(ApplyError, "previous last-good state restored"):
+                commit(candidate, config_already_written=False)
+
+            self.assertEqual(sync.call_args_list[0].args, ())
+            self.assertEqual(sync.call_args_list[0].kwargs, {"required": False})
+            self.assertEqual(sync.call_args_list[1].args, ())
+            self.assertEqual(sync.call_args_list[1].kwargs, {"required": True})
 
     def test_successful_backup_history_rotates_to_five(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

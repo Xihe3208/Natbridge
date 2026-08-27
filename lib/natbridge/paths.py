@@ -18,6 +18,8 @@ REJECTED_DIR = STATE_DIR / "rejected"
 RUN_DIR = Path("/run/natbridge")
 AUTH_RUNTIME_DIR = Path("/run/natbridge-auth")
 LOCK_PATH = RUN_DIR / "transaction.lock"
+IPV4_FORWARDING_CONFIG_PATH = Path("/etc/sysctl.d/99-natbridge-ip-forward.conf")
+IPV4_FORWARDING_STATE_PATH = STATE_DIR / "ip-forwarding.json"
 
 NFT_TABLE = "natbridge"
 # Marks are allocated per installation instead of reserving a globally fixed

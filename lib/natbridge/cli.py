@@ -19,7 +19,13 @@ from .paths import (
     LAST_GOOD_PATH,
     REJECTED_DIR,
 )
-from .system import CommandError, ipv4_interfaces, run
+from .system import (
+    CommandError,
+    forwarding_state_error,
+    ipv4_interfaces,
+    read_ipv4_forwarding,
+    run,
+)
 from .transaction import (
     ApplyError,
     check_candidate,
@@ -463,16 +469,26 @@ def command_check(_: argparse.Namespace) -> int:
                 errors.append(str(error))
                 print(f"ERROR: candidate preflight: {error}")
 
+        forwarding_required = any(not rule.password for rule in document.rules)
+        forwarding_read_error: str | None = None
         try:
-            forwarding = Path("/proc/sys/net/ipv4/ip_forward").read_text().strip()
-        except OSError as error:
+            forwarding = read_ipv4_forwarding()
+        except (CommandError, OSError) as error:
             forwarding = "unknown"
-            errors.append(f"cannot read IPv4 forwarding state: {error}")
-        if forwarding != "1":
-            errors.append(f"IPv4 forwarding is {forwarding}, expected 1")
-            print(f"ERROR: IPv4 forwarding is {forwarding}, expected 1")
+            forwarding_read_error = f"cannot read IPv4 forwarding state: {error}"
+            errors.append(forwarding_read_error)
+        forwarding_error = (
+            forwarding_read_error
+            if forwarding_read_error
+            else forwarding_state_error(required=forwarding_required)
+        )
+        if forwarding_error:
+            errors.append(forwarding_error)
+            print(f"ERROR: {forwarding_error}")
+        elif forwarding_required:
+            print("IPv4 forwarding: enabled (required by direct pw:n mappings)")
         else:
-            print("IPv4 forwarding: enabled")
+            print(f"IPv4 forwarding: {forwarding} (not required by current rules)")
 
         auth_state = _service_state("natbridge-auth.service")
         print(f"Authentication service: {auth_state}")

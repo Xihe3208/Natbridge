@@ -13,7 +13,15 @@ from natbridge.nft import generate_nft, runtime_rule_errors
 from natbridge.parser import ConfigError, parse_text
 from natbridge.paths import ROUTING_PROTOCOL
 from natbridge.routing import RouteEntry, apply_plan, build_plan, cleanup_owned, marks
-from natbridge.system import CommandError, InterfaceAddress, ensure_ipv4_forwarding, ipv4_interfaces, validate_ip_text
+from natbridge.transaction import _forwarding_required
+from natbridge.system import (
+    CommandError,
+    InterfaceAddress,
+    ensure_ipv4_forwarding,
+    ipv4_interfaces,
+    sync_ipv4_forwarding,
+    validate_ip_text,
+)
 from natbridge.auth.config import load_gateway_configs
 from natbridge.validate import validate_document
 
@@ -144,6 +152,95 @@ class ForwardingTests(unittest.TestCase):
         ):
             ensure_ipv4_forwarding()
         run.assert_not_called()
+
+    def test_dynamic_rule_lifecycle_tracks_only_direct_mappings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            proc = root / "ip_forward"
+            config = root / "etc" / "sysctl.d" / "99-natbridge-ip-forward.conf"
+            state = root / "var" / "lib" / "natbridge" / "ip-forwarding.json"
+            proc.write_text("0\n")
+
+            def fake_run(argv, **kwargs):
+                if argv[:2] == ["/usr/sbin/sysctl", "-w"]:
+                    proc.write_text(argv[2].rsplit("=", 1)[1] + "\n")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with (
+                patch("natbridge.system.IPV4_FORWARDING_PATH", proc),
+                patch("natbridge.system.IPV4_FORWARDING_CONFIG_PATH", config),
+                patch("natbridge.system.IPV4_FORWARDING_STATE_PATH", state),
+                patch("natbridge.system.run", side_effect=fake_run),
+            ):
+                # no pw:n -> pw:n -> add pw:y -> delete pw:n -> pw:n -> no rules
+                documents = (
+                    parse_text("\n"),
+                    parse_text("1.1.1.1:20000 -> 10.0.0.10:80 protocol:tcp pw:n\n"),
+                    parse_text(
+                        "1.1.1.1:20000 -> 10.0.0.10:80 protocol:tcp pw:n\n"
+                        "1.1.1.1:20001 -> 10.0.0.11:80 protocol:tcp pw:y\n"
+                    ),
+                    parse_text("1.1.1.1:20001 -> 10.0.0.11:80 protocol:tcp pw:y\n"),
+                    parse_text("1.1.1.1:20002 -> 10.0.0.12:80 protocol:tcp pw:n\n"),
+                    parse_text("\n"),
+                )
+                for document, expected in zip(documents, ("0", "1", "1", "0", "1", "0")):
+                    required = _forwarding_required(document)
+                    sync_ipv4_forwarding(required=required)
+                    self.assertEqual(proc.read_text().strip(), expected)
+                    self.assertEqual(config.exists(), required)
+                self.assertFalse(state.exists())
+
+    def test_preexisting_forwarding_is_never_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            proc = root / "ip_forward"
+            config = root / "etc" / "sysctl.d" / "99-natbridge-ip-forward.conf"
+            state = root / "var" / "lib" / "natbridge" / "ip-forwarding.json"
+            proc.write_text("1\n")
+            calls: list[list[str]] = []
+
+            def fake_run(argv, **kwargs):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with (
+                patch("natbridge.system.IPV4_FORWARDING_PATH", proc),
+                patch("natbridge.system.IPV4_FORWARDING_CONFIG_PATH", config),
+                patch("natbridge.system.IPV4_FORWARDING_STATE_PATH", state),
+                patch("natbridge.system.run", side_effect=fake_run),
+            ):
+                sync_ipv4_forwarding(required=True)
+                sync_ipv4_forwarding(required=False)
+            self.assertEqual(proc.read_text().strip(), "1")
+            self.assertEqual(calls, [])
+            self.assertFalse(config.exists())
+
+    def test_existing_other_sysctl_file_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            proc = root / "ip_forward"
+            config = root / "etc" / "sysctl.d" / "99-natbridge-ip-forward.conf"
+            state = root / "var" / "lib" / "natbridge" / "ip-forwarding.json"
+            proc.write_text("0\n")
+            config.parent.mkdir(parents=True)
+            config.write_text("# managed by another program\nnet.ipv4.ip_forward = 0\n")
+
+            def fake_run(argv, **kwargs):
+                proc.write_text(argv[2].rsplit("=", 1)[1] + "\n")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with (
+                patch("natbridge.system.IPV4_FORWARDING_PATH", proc),
+                patch("natbridge.system.IPV4_FORWARDING_CONFIG_PATH", config),
+                patch("natbridge.system.IPV4_FORWARDING_STATE_PATH", state),
+                patch("natbridge.system.run", side_effect=fake_run),
+            ):
+                sync_ipv4_forwarding(required=True)
+                sync_ipv4_forwarding(required=False)
+            self.assertEqual(proc.read_text().strip(), "0")
+            self.assertTrue(config.exists())
+            self.assertIn("managed by another program", config.read_text())
 
 
 class GenerationTests(unittest.TestCase):

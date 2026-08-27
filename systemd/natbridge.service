@@ -7,6 +7,5 @@ ConditionPathExists=/var/lib/natbridge/applied.json
 
 [Service]
 Type=oneshot
-ExecStartPre=/usr/sbin/sysctl -w net.ipv4.ip_forward=1
 ExecStart=/opt/natbridge/app/nat --reconcile-last-good
 TimeoutStartSec=120

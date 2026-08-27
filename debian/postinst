@@ -91,9 +91,17 @@ case "$1" in
         fi
         chmod 0600 "$secret"
 
-        # Direct pw:n mappings require IPv4 forwarding immediately after
-        # installation; the sysctl.d file makes this persistent across boot.
-        /usr/sbin/sysctl -w net.ipv4.ip_forward=1 >/dev/null
+        # Forwarding is a runtime property of the successfully applied
+        # configuration. Reconcile it here for upgrades from releases that
+        # enabled it unconditionally; fresh installs with no last-good state
+        # leave the administrator's forwarding setting untouched.
+        if [ -f /var/lib/natbridge/last-good.conf ]; then
+            PYTHONPATH=/opt/natbridge/lib /usr/bin/python3 -c \
+                'from natbridge.parser import parse_file; from natbridge.paths import LAST_GOOD_PATH; from natbridge.system import sync_ipv4_forwarding; d=parse_file(LAST_GOOD_PATH); sync_ipv4_forwarding(required=any(not rule.password for rule in d.rules))'
+        else
+            PYTHONPATH=/opt/natbridge/lib /usr/bin/python3 -c \
+                'from natbridge.system import sync_ipv4_forwarding; sync_ipv4_forwarding(required=False)'
+        fi
 
         # nat uninstall --keep-config disables the units as part of removing
         # the package. A later reinstall must restore NATBridge's normal

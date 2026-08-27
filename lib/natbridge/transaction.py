@@ -33,7 +33,7 @@ from .routing import (
     serialize_plan,
     verify_plan,
 )
-from .system import ensure_ipv4_forwarding, run
+from .system import forwarding_state_error, run, sync_ipv4_forwarding
 from .validate import ValidationReport, validate_document
 
 
@@ -120,9 +120,12 @@ def _prevalidate_auth_listeners(document: Document, addresses: dict[str, object]
         raise ApplyError("authentication listener preflight failed:\n" + "\n".join(conflicts))
 
 
-def _ensure_forwarding_if_needed(document: Document) -> None:
-    if any(not rule.password for rule in document.rules):
-        ensure_ipv4_forwarding()
+def _forwarding_required(document: Document) -> bool:
+    return any(not rule.password for rule in document.rules)
+
+
+def _sync_forwarding(document: Document) -> None:
+    sync_ipv4_forwarding(required=_forwarding_required(document))
 
 
 def _state() -> dict[str, object]:
@@ -195,6 +198,9 @@ def verify_runtime(document: Document, plan: list[RouteEntry]) -> list[str]:
             errors.extend(runtime_rule_errors(document, marks(plan), validation.interfaces, owner_id))
     errors.extend(verify_plan(plan))
     errors.extend(_verify_auth(document, validation.interfaces))
+    forwarding_error = forwarding_state_error(required=_forwarding_required(document))
+    if forwarding_error:
+        errors.append(forwarding_error)
     return errors
 
 
@@ -250,7 +256,12 @@ def _restore_old(
 ) -> list[str]:
     errors: list[str] = []
     if old_document is None:
-        return ["no last-good configuration exists; automatic rollback is unavailable"]
+        errors.append("no last-good configuration exists; automatic rollback is unavailable")
+        try:
+            sync_ipv4_forwarding(required=False)
+        except Exception as error:
+            errors.append(f"clear IPv4 forwarding state: {error}")
+        return errors
     try:
         atomic_write(CONFIG_PATH, old_document.render())
         atomic_write(ACTIVE_CONFIG_PATH, old_document.render(), mode=0o600)
@@ -275,6 +286,10 @@ def _restore_old(
             remove_managed_table()
     except Exception as error:
         errors.append(f"restore nftables: {error}")
+    try:
+        _sync_forwarding(old_document)
+    except Exception as error:
+        errors.append(f"restore IPv4 forwarding state: {error}")
     if not errors:
         errors.extend(verify_runtime(old_document, old_plan))
     return errors
@@ -290,7 +305,6 @@ def commit(
     old_plan, old_owned_routes = _routing_state()
     try:
         prepared = prepare(document, previous_plan=old_plan)
-        _ensure_forwarding_if_needed(document)
     except Exception as error:
         rejected = _save_rejected(document, str(error).replace("\n", "; "))
         if old_document is not None:
@@ -322,6 +336,7 @@ def commit(
         journal["phase"] = "applying"
         atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
 
+        _sync_forwarding(document)
         _restart_auth()
         created_routes = apply_plan(
             prepared.plan,
@@ -372,11 +387,15 @@ def reconcile_last_good() -> str:
     document = parse_file(LAST_GOOD_PATH)
     state = _state()
     saved_plan, saved_owned_routes = _routing_state()
+    # Always reconcile forwarding first. This also removes the static sysctl
+    # file left by releases predating ownership tracking when no direct rule
+    # is present, even if all other runtime state already matches.
+    _sync_forwarding(document)
     if state.get("digest") == document.digest and not verify_runtime(document, saved_plan):
         return document.digest
     prepared = prepare(document, previous_plan=saved_plan)
     try:
-        _ensure_forwarding_if_needed(document)
+        _sync_forwarding(document)
         atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o600)
         _restart_auth()
         created_routes = apply_plan(

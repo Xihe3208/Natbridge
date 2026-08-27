@@ -121,6 +121,14 @@ reconcile、服务清理和卸载只删除同时匹配这些 ownership 信息的
 
 成功部署的 nftables 派生文件保存在 `/var/lib/natbridge/generated/nftables.nft`，不得手工编辑。使用 `nat check` 检查漂移，使用 `nat reload` 显式部署。
 
+IPv4 forwarding 也只由成功部署的 `pw:n` 规则驱动。存在至少一条这类规则时，
+NATBridge 会运行时确保 `net.ipv4.ip_forward=1`，并按需创建
+`/etc/sysctl.d/99-natbridge-ip-forward.conf`；`pw:y` 不会单独启用系统级转发。
+最后一条 `pw:n` 规则被删除或禁用后，NATBridge 会删除自己创建的 sysctl 文件，
+并且只在此前确实把系统从 0 改为 1 时恢复为 0。系统原本为 1，或专用 sysctl
+文件由管理员/其他软件接管时，NATBridge 不会关闭或覆盖它们。卸载和旧版本升级
+也会清理 NATBridge 旧版遗留的专用文件。
+
 ## systemd
 
 - `natbridge.service`：恢复最后一次成功部署的运行态。
