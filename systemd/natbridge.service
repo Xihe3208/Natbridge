@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the last successfully applied NAT state
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/natbridge/applied.json
+
+[Service]
+Type=oneshot
+ExecStart=/opt/natbridge/app/nat --reconcile-last-good
+TimeoutStartSec=120

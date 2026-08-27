@@ -124,12 +124,33 @@ def apply_plan(plan: list[RouteEntry]) -> None:
 
 def verify_plan(plan: list[RouteEntry]) -> list[str]:
     errors: list[str] = []
-    rules = run(["/usr/sbin/ip", "-j", "rule", "show"]).stdout
-    routes = run(["/usr/sbin/ip", "-j", "route", "show", "table", "all"]).stdout
+    rules = json.loads(run(["/usr/sbin/ip", "-j", "rule", "show"]).stdout)
+    routes = json.loads(run(["/usr/sbin/ip", "-j", "route", "show", "table", "all"]).stdout)
     for entry in plan:
-        if str(entry.priority) not in rules or str(entry.table) not in rules:
+        matching_rule = next(
+            (
+                rule
+                for rule in rules
+                if rule.get("priority") == entry.priority
+                and str(rule.get("table")) == str(entry.table)
+                and rule.get("fwmark") == hex(entry.mark)
+            ),
+            None,
+        )
+        if matching_rule is None:
             errors.append(f"policy rule missing for {entry.interface}")
-        if str(entry.table) not in routes or entry.interface not in routes:
+        matching_route = next(
+            (
+                route
+                for route in routes
+                if route.get("dst") == "default"
+                and str(route.get("table")) == str(entry.table)
+                and route.get("dev") == entry.interface
+                and route.get("gateway") == entry.gateway
+            ),
+            None,
+        )
+        if matching_route is None:
             errors.append(f"policy route missing for {entry.interface}")
     return errors
 

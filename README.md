@@ -1,0 +1,124 @@
+# NATBridge
+
+NATBridge 是配置驱动的 IPv4 端口转发管理器。正式命令为 `nat`，统一管理 nftables DNAT、策略路由和 HTTP 访问认证。
+
+## 目录职责
+
+```text
+/opt/natbridge/
+├── app/                 # 可执行入口
+├── lib/natbridge/       # CLI、解析、事务、nftables、routing 和认证后端
+├── web/                 # 登录页面、CSS、JavaScript
+├── systemd/             # systemd unit 的版本管理源
+├── tests/               # 自动化测试
+├── README.md
+└── VERSION
+```
+
+系统级文件：
+
+```text
+/etc/natbridge/rules.conf          # 唯一端口映射配置源
+/etc/natbridge/natbridge.conf      # 认证及全局配置
+/var/lib/natbridge/                # active、last-good、备份、rejected 和认证密钥
+/run/natbridge/                    # 锁和事务候选临时文件
+/usr/local/bin/nat                 # 指向 /opt/natbridge/app/nat
+/etc/systemd/system/natbridge*.service
+```
+
+程序升级或替换 `/opt/natbridge` 不得删除 `/etc/natbridge` 与 `/var/lib/natbridge`。
+
+## 配置与部署模型
+
+端口映射只允许来自 `/etc/natbridge/rules.conf`：
+
+```text
+CLI / 手动编辑
+      ↓
+/etc/natbridge/rules.conf
+      ↓
+校验与候选预验证
+      ↓
+事务提交
+      ↓
+active / last-good
+      ↓
+认证 / routing / nftables
+```
+
+规则格式为一行一条，允许空行和 `#` 注释：
+
+```text
+<PUBLIC_IP>:20000 -> 10.0.0.10:80 protocol:tcp pw:y
+<PUBLIC_IP>:20001 -> 10.0.0.11:88 protocol:tcp pw:n
+<PUBLIC_IP>:20002 -> 10.0.0.12:5000 protocol:udp pw:n
+```
+
+冲突键为公网 IP、协议和公网端口。`pw:y` 仅支持 HTTP over TCP；UDP 或非 HTTP TCP 不能使用现有网页认证。
+
+手工修改不会自动应用：
+
+```bash
+vi /etc/natbridge/rules.conf
+nat check
+nat reload
+```
+
+`natbridge-reconcile.timer` 只恢复已经成功部署的 active/last-good，绝不自动应用尚未执行 `nat reload` 的期望配置。
+
+## CLI
+
+```text
+nat list
+nat add
+nat edit
+nat del
+nat passwd
+nat reload
+nat check
+nat status
+```
+
+所有写操作共享 `/run/natbridge/transaction.lock`，并执行候选生成、验证、认证更新、routing 更新、nftables 应用和最终运行态验证。失败候选进入 `/var/lib/natbridge/rejected/`；只有成功提交才生成最近五份历史备份。
+
+## HTTP 认证
+
+认证后端位于 `/opt/natbridge/lib/natbridge/auth`，网页资源位于 `/opt/natbridge/web`。认证算法、时间密码、HMAC Cookie、来源 IP 绑定、限流和 HTTP 代理行为保持独立于端口映射配置。
+
+认证进程只读取 `/var/lib/natbridge/active.conf` 中 `pw:y` 的规则，不维护第二套映射。Cookie 名称和页面 URL 等兼容值位于 `/etc/natbridge/natbridge.conf`。
+
+认证密钥位于 `/var/lib/natbridge/auth/secret`，权限必须保持为 `0600`。更换密钥会使现有 Cookie 失效。
+
+## nftables 与策略路由
+
+只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。NATBridge 拥有 `table ip natbridge`、自己的 mark 范围、策略规则优先级和路由表范围。
+
+成功部署的 nftables 派生文件保存在 `/var/lib/natbridge/generated/nftables.nft`，不得手工编辑。使用 `nat check` 检查漂移，使用 `nat reload` 显式部署。
+
+## systemd
+
+- `natbridge.service`：恢复最后一次成功部署的运行态。
+- `natbridge-reconcile.timer`：周期检查并恢复 active/last-good。
+- `natbridge-auth.service`：HTTP 认证和代理执行组件。
+
+检查命令：
+
+```bash
+systemctl status natbridge.service natbridge-reconcile.timer natbridge-auth.service
+journalctl -u natbridge-auth.service
+```
+
+## 开发验证
+
+```bash
+PYTHONPATH=/opt/natbridge/lib python3 -m unittest discover -s /opt/natbridge/tests -v
+PYTHONPATH=/opt/natbridge/lib python3 -c \
+  'from natbridge.cli import main; from natbridge.auth.config import AUTH_CONFIG'
+systemd-analyze verify /opt/natbridge/systemd/*
+```
+
+日志默认进入 journald，源码目录不保存日志、密钥、配置备份或运行状态。
+
+## Git
+
+NATBridge 主仓库位于 `/opt/natbridge`。历史中的 NAT 核心、认证组件和旧入口仓库提交均作为本仓库可达提交保留；正式开发只使用这一套工作树。

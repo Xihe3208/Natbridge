@@ -3,20 +3,40 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+from pathlib import Path
 import sys
 
 from .io import locked
 from .model import Rule
 from .parser import ConfigError, Document, parse_file, parse_text
-from .paths import APPLIED_STATE_PATH, BACKUP_DIR, CONFIG_PATH, LAST_GOOD_PATH
-from .system import CommandError, ipv4_interfaces, run
-from .transaction import ApplyError, commit, reconcile_last_good, reject_raw_and_restore, verify_runtime
+from .paths import (
+    ACTIVE_CONFIG_PATH,
+    APPLIED_STATE_PATH,
+    BACKUP_DIR,
+    CONFIG_PATH,
+    LAST_GOOD_PATH,
+    REJECTED_DIR,
+)
+from .system import CommandError, ipv4_interfaces, run, validate_ip_text
+from .transaction import (
+    ApplyError,
+    check_candidate,
+    commit,
+    reconcile_last_good,
+    reject_raw_and_restore,
+    verify_runtime,
+)
 from .routing import deserialize_plan
 from .validate import validate_document
 
 
 def _rule_from_text(text: str) -> Rule:
-    document = parse_text(text.strip() + "\n")
+    expanded = text.strip()
+    if "protocol:" not in expanded.lower():
+        expanded += " protocol:tcp"
+    if "pw:" not in expanded.lower():
+        expanded += " pw:n"
+    document = parse_text(expanded + "\n")
     if len(document.rules) != 1:
         raise ConfigError(["exactly one rule is required"])
     return document.rules[0].without_line_number()
@@ -27,7 +47,7 @@ def _confirm(prompt: str, *, assume_yes: bool = False) -> bool:
         return True
     if not sys.stdin.isatty():
         return False
-    return input(f"{prompt} [y/N]: ").strip().lower() in {"y", "yes"}
+    return input(f"{prompt} (y/n): ").strip().lower() in {"y", "yes"}
 
 
 def _select(document: Document, selector: str) -> int:
@@ -46,20 +66,72 @@ def _print_rules(document: Document) -> None:
     if not document.rules:
         print("No configured mappings.")
         return
-    groups: dict[tuple[str, str], list[tuple[int, Rule]]] = {}
+    groups: dict[str, dict[str, list[tuple[int, Rule]]]] = {}
     for index, rule in enumerate(document.rules, 1):
         interface = addresses.get(rule.public_ip)
         name = interface.interface if interface else "interface missing"
-        groups.setdefault((name, rule.public_ip), []).append((index, rule))
-    for (interface, address), rules in groups.items():
-        availability = "available" if address in addresses else "unavailable"
-        print(f"{interface} ({address}, {availability})")
-        for index, rule in rules:
-            pw = "password" if rule.password else "direct"
-            print(
-                f"  [{index}] {rule.public_ip}:{rule.public_port}/{rule.protocol}"
-                f" -> {rule.target_ip}:{rule.target_port} [{pw}]"
-            )
+        groups.setdefault(name, {}).setdefault(rule.public_ip, []).append((index, rule))
+    for interface, ip_groups in groups.items():
+        print(interface)
+        ip_items = list(ip_groups.items())
+        for ip_index, (address, rules) in enumerate(ip_items):
+            last_ip = ip_index == len(ip_items) - 1
+            availability = "" if address in addresses else " (unavailable, interface missing)"
+            print(f"{'└─' if last_ip else '├─'} {address}{availability}")
+            for rule_index, (index, rule) in enumerate(rules):
+                branch = "└─" if rule_index == len(rules) - 1 else "├─"
+                indent = "   " if last_ip else "│  "
+                print(
+                    f"{indent}{branch} [{index}] {rule.protocol.upper()} :{rule.public_port}"
+                    f" -> {rule.target_ip}:{rule.target_port}     pw:{'y' if rule.password else 'n'}"
+                )
+
+
+def _compress_ports(ports: list[int]) -> str:
+    if not ports:
+        return "none"
+    ordered = sorted(set(ports))
+    ranges: list[str] = []
+    start = previous = ordered[0]
+    for port in ordered[1:]:
+        if port == previous + 1:
+            previous = port
+            continue
+        ranges.append(str(start) if start == previous else f"{start}-{previous}")
+        start = previous = port
+    ranges.append(str(start) if start == previous else f"{start}-{previous}")
+    return ", ".join(ranges)
+
+
+def _print_available(document: Document) -> None:
+    addresses = ipv4_interfaces()
+    print("Available:\n")
+    eligible = [
+        item
+        for item in addresses.values()
+        if item.up and item.interface != "lo" and validate_ip_text(item.address, public=True) is None
+    ]
+    if not eligible:
+        print("  No usable public interface/IP is currently available.")
+    for address in sorted(eligible, key=lambda item: (item.interface, item.address)):
+        tcp = [r.public_port for r in document.rules if r.public_ip == address.address and r.protocol == "tcp"]
+        udp = [r.public_port for r in document.rules if r.public_ip == address.address and r.protocol == "udp"]
+        print(address.interface)
+        print(f"└─ {address.address}")
+        print(f"   Used TCP: {_compress_ports(tcp)}")
+        print(f"   Used UDP: {_compress_ports(udp)}")
+    missing = sorted({rule.public_ip for rule in document.rules if rule.public_ip not in addresses})
+    for address in missing:
+        tcp = [r.public_port for r in document.rules if r.public_ip == address and r.protocol == "tcp"]
+        udp = [r.public_port for r in document.rules if r.public_ip == address and r.protocol == "udp"]
+        print("interface missing")
+        print(f"└─ {address} (unavailable)")
+        print(f"   Used TCP: {_compress_ports(tcp)}")
+        print(f"   Used UDP: {_compress_ports(udp)}")
+
+
+def _split_values(values: list[str]) -> list[str]:
+    return [part.strip() for value in values for part in value.split(",") if part.strip()]
 
 
 def command_list(_: argparse.Namespace) -> int:
@@ -76,13 +148,14 @@ def _warn_http(rule: Rule, assume_yes: bool) -> bool:
 
 
 def command_add(args: argparse.Namespace) -> int:
-    raw = args.rules
-    if not raw:
-        raw = [part.strip() for part in input("Add rules: ").split(",") if part.strip()]
+    raw = _split_values(args.rules)
     successes: list[str] = []
     failures: list[str] = []
     with locked(exclusive=True):
         document = parse_file(CONFIG_PATH)
+        if not raw:
+            _print_available(document)
+            raw = _split_values([input("\nAdd rules: ")])
         original_text = CONFIG_PATH.read_text(encoding="utf-8")
         candidate = copy.deepcopy(document)
         for text in raw:
@@ -98,7 +171,7 @@ def command_add(args: argparse.Namespace) -> int:
                 if conflict is not None:
                     old = candidate.rules[conflict]
                     print(f"Conflict: {old.canonical()}")
-                    if not _confirm(f"Overwrite with {rule.canonical()}?", assume_yes=args.yes):
+                    if not _confirm("Overwrite?", assume_yes=args.yes):
                         failures.append(f"{rule.canonical()} (conflict not overwritten)")
                         continue
                     candidate.replace_rule(conflict, rule)
@@ -115,6 +188,7 @@ def command_add(args: argparse.Namespace) -> int:
             )
             for warning in warnings:
                 print(f"Warning: {warning}", file=sys.stderr)
+            _enable_reconcile_after_success()
     for item in successes:
         print(f"Succeed: {item}")
     for item in failures:
@@ -131,7 +205,8 @@ def command_edit(args: argparse.Namespace) -> int:
             args.selector = input("Rule number or IP:port/protocol: ").strip()
         index = _select(document, args.selector)
         old = document.rules[index]
-        replacement_text = args.rule or input(f"Replacement [{old.canonical()}]: ").strip()
+        print(f"Current:\n{old.canonical()}\n")
+        replacement_text = args.rule or input("New:\n").strip()
         if not replacement_text:
             raise ValueError("replacement rule is required")
         replacement = _rule_from_text(replacement_text)
@@ -162,6 +237,7 @@ def command_edit(args: argparse.Namespace) -> int:
         )
         for warning in warnings:
             print(f"Warning: {warning}", file=sys.stderr)
+        _enable_reconcile_after_success()
     print(f"Updated: {replacement.canonical()}")
     return 0
 
@@ -170,16 +246,28 @@ def command_delete(args: argparse.Namespace) -> int:
     with locked(exclusive=True):
         document = parse_file(CONFIG_PATH)
         original_text = CONFIG_PATH.read_text(encoding="utf-8")
-        selectors = args.selectors
+        selectors = _split_values(args.selectors)
         if not selectors:
             _print_rules(document)
-            selectors = [part.strip() for part in input("Delete rules: ").split(",") if part.strip()]
-        indices = sorted({_select(document, selector) for selector in selectors})
+            selectors = _split_values([input("Delete rules: ")])
+        indices: list[int] = []
+        invalid: list[str] = []
+        for selector in selectors:
+            try:
+                indices.append(_select(document, selector))
+            except ValueError:
+                invalid.append(selector)
+        indices = sorted(set(indices))
+        for selector in invalid:
+            print(f"Invalid selector, skipped: {selector}")
+        if not indices:
+            print("No valid rules selected.")
+            return 1
         chosen = [document.rules[index] for index in indices]
-        print("Will delete:")
+        print("The following rules will be deleted:")
         for rule in chosen:
             print(f"  {rule.canonical()}")
-        if not _confirm("Confirm deletion", assume_yes=args.yes):
+        if not _confirm("Continue?", assume_yes=args.yes):
             print("Cancelled.")
             return 1
         for index in reversed(indices):
@@ -189,6 +277,7 @@ def command_delete(args: argparse.Namespace) -> int:
             config_already_written=False,
             expected_config_text=original_text,
         )
+        _enable_reconcile_after_success()
     print(f"Deleted {len(chosen)} rule(s).")
     return 0
 
@@ -204,9 +293,12 @@ def command_passwd(args: argparse.Namespace) -> int:
             _print_rules(document)
             args.selector = input("Rule number or IP:port/protocol: ").strip()
         if args.state is None:
-            args.state = input("Password state [on/off]: ").strip().lower()
+            print("[1] Enable\n[2] Disable")
+            args.state = input("Select: ").strip().lower()
+        state_aliases = {"1": "on", "enable": "on", "2": "off", "disable": "off"}
+        args.state = state_aliases.get(args.state, args.state)
         if args.state not in {"on", "off"}:
-            raise ValueError("password state must be on or off")
+            raise ValueError("password state must be 1/enable/on or 2/disable/off")
         index = _select(document, args.selector)
         old = document.rules[index]
         enable = args.state == "on"
@@ -229,6 +321,7 @@ def command_passwd(args: argparse.Namespace) -> int:
             config_already_written=False,
             expected_config_text=original_text,
         )
+        _enable_reconcile_after_success()
     print(f"Password {'enabled' if enable else 'disabled'}: {replacement.canonical()}")
     return 0
 
@@ -240,76 +333,150 @@ def _applied_state() -> dict[str, object]:
         return {}
 
 
+def _optional_document(path: Path) -> Document | None:
+    try:
+        return parse_file(path)
+    except ConfigError:
+        return None
+
+
+def _service_state(name: str) -> str:
+    result = run(["/usr/bin/systemctl", "is-active", name], check=False)
+    return result.stdout.strip() or "unknown"
+
+
+def _enable_reconcile_after_success() -> None:
+    result = run(
+        ["/usr/bin/systemctl", "enable", "--now", "natbridge-reconcile.timer"],
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or "unknown systemd error"
+        print(f"WARNING: configuration committed but reconcile timer was not enabled: {detail}", file=sys.stderr)
+
+
 def command_check(_: argparse.Namespace) -> int:
     with locked(exclusive=False):
         document = parse_file(CONFIG_PATH)
         report = validate_document(document, require_interfaces=True)
+        errors = list(report.errors)
         for warning in report.warnings:
             print(f"WARNING: {warning}")
-        for error in report.errors:
+        for error in errors:
             print(f"ERROR: {error}")
+        if report.ok:
+            try:
+                check_candidate(document)
+                print("Candidate auth/routing preflight and nft -c passed.")
+            except Exception as error:
+                errors.append(str(error))
+                print(f"ERROR: candidate preflight: {error}")
+
+        try:
+            forwarding = Path("/proc/sys/net/ipv4/ip_forward").read_text().strip()
+        except OSError as error:
+            forwarding = "unknown"
+            errors.append(f"cannot read IPv4 forwarding state: {error}")
+        if forwarding != "1":
+            errors.append(f"IPv4 forwarding is {forwarding}, expected 1")
+            print(f"ERROR: IPv4 forwarding is {forwarding}, expected 1")
+        else:
+            print("IPv4 forwarding: enabled")
+
+        auth_state = _service_state("natbridge-auth.service")
+        print(f"Authentication service: {auth_state}")
+        if auth_state != "active":
+            errors.append(f"authentication service is {auth_state}")
+
+        active = _optional_document(ACTIVE_CONFIG_PATH)
+        last_good = _optional_document(LAST_GOOD_PATH)
         applied = _applied_state()
         applied_digest = applied.get("digest")
-        if applied_digest != document.digest:
-            print("PENDING: rules.conf has not been successfully reloaded")
-        expected_runtime = applied_digest
+        if active is None or active.digest != document.digest:
+            print("PENDING: desired rules.conf differs from active.conf")
+        else:
+            print("Desired and active configuration: SYNCHRONIZED")
+        if active is None or last_good is None or active.digest != last_good.digest:
+            errors.append("active.conf and last-good.conf differ or are missing")
+            print("OUT OF SYNC: active.conf and last-good.conf differ or are missing")
+
         runtime_errors: list[str] = []
-        if expected_runtime and LAST_GOOD_PATH.exists():
-            last_good = parse_file(LAST_GOOD_PATH)
+        if applied_digest and last_good is not None:
             routing = applied.get("routing", [])
             plan = deserialize_plan(routing) if isinstance(routing, list) else []
             runtime_errors = verify_runtime(last_good, plan)
+        else:
+            runtime_errors.append("no successfully applied NAT Manager runtime state")
         for error in runtime_errors:
             print(f"OUT OF SYNC: {error}")
-        if expected_runtime and not runtime_errors:
+        if applied_digest and not runtime_errors:
             print("Runtime matches last-good.")
-        if report.ok:
+        if report.ok and not errors:
             print("Configuration syntax and ownership checks passed.")
-        return 0 if report.ok and not runtime_errors else 2
+        return 0 if report.ok and not errors and not runtime_errors else 2
 
 
 def command_status(_: argparse.Namespace) -> int:
     with locked(exclusive=False):
-        document = parse_file(CONFIG_PATH)
+        desired = parse_file(CONFIG_PATH)
+        active = _optional_document(ACTIVE_CONFIG_PATH)
+        last_good = _optional_document(LAST_GOOD_PATH)
         addresses = ipv4_interfaces()
         applied = _applied_state()
         applied_digest = applied.get("digest")
-        pending = applied_digest != document.digest
+        pending = active is None or desired.digest != active.digest
+        deployment_consistent = (
+            active is not None and last_good is not None and active.digest == last_good.digest
+        )
         runtime_errors: list[str] = []
-        if applied_digest and LAST_GOOD_PATH.exists():
-            last_good = parse_file(LAST_GOOD_PATH)
+        if applied_digest and last_good is not None:
             routing = applied.get("routing", [])
             plan = deserialize_plan(routing) if isinstance(routing, list) else []
             runtime_errors = verify_runtime(last_good, plan)
-        runtime_ok = bool(applied_digest) and not runtime_errors
-        services = {}
+        runtime_ready = bool(applied_digest)
+        runtime_ok = runtime_ready and deployment_consistent and not runtime_errors
+        if pending:
+            overall = "PENDING"
+        elif not runtime_ready:
+            overall = "NOT READY"
+        elif not runtime_ok:
+            overall = "OUT OF SYNC"
+        else:
+            overall = "OK"
+
+        services: dict[str, str] = {}
         for name in (
-            "nofrp0-auth-gateway.service",
-            "nat-forward.service",
-            "nat.service",
-            "nat-console.service",
+            "natbridge-auth.service",
+            "natbridge.service",
+            "natbridge-reconcile.timer",
             "IP.service",
         ):
-            result = run(["/usr/bin/systemctl", "is-active", name], check=False)
-            services[name] = result.stdout.strip() or "unknown"
-        print(f"Config: {'PENDING' if pending else 'APPLIED'} ({document.digest[:12]})")
-        print(f"Runtime: {'IN SYNC' if runtime_ok else 'OUT OF SYNC'}")
-        print(f"Rules: {len(document.rules)}")
+            services[name] = _service_state(name)
+        print(f"Overall: {overall}")
+        print(
+            f"Desired: {'PENDING' if pending else 'SYNCHRONIZED'} "
+            f"({desired.digest[:12]}, {CONFIG_PATH})"
+        )
+        active_label = active.digest[:12] if active else "missing/invalid"
+        last_good_label = last_good.digest[:12] if last_good else "missing/invalid"
+        print(f"Active: {active_label} ({ACTIVE_CONFIG_PATH})")
+        print(f"Last-good: {last_good_label} ({LAST_GOOD_PATH})")
+        print(f"Runtime: {'OK' if runtime_ok else ('NOT READY' if not runtime_ready else 'OUT OF SYNC')}")
+        print(f"Rules: desired={len(desired.rules)} active={len(active.rules) if active else 0}")
         print(f"Last applied: {applied.get('applied_at', 'never')}")
         print(f"Backups: {len(list(BACKUP_DIR.glob('rules.conf.*')))}")
+        print(f"Rejected: {len(list(REJECTED_DIR.glob('*.rejected')))}")
         for error in runtime_errors:
             print(f"Runtime issue: {error}")
         for name, state in services.items():
             print(f"Service {name}: {state}")
-        if services.get("nat.service") == "active" or services.get("nat-console.service") == "active":
-            print("Migration: legacy NAT writers are still active")
-        for rule in document.rules:
+        for rule in desired.rules:
             interface = addresses.get(rule.public_ip)
             if interface:
                 print(f"Interface {rule.public_ip}: {interface.interface} ({'up' if interface.up else 'down'})")
             else:
                 print(f"Interface {rule.public_ip}: unavailable / interface missing")
-    return 0 if not pending and runtime_ok else 2
+    return 0 if overall == "OK" else 2
 
 
 def command_reload(_: argparse.Namespace) -> int:
@@ -325,6 +492,7 @@ def command_reload(_: argparse.Namespace) -> int:
         warnings = commit(document, config_already_written=True)
         for warning in warnings:
             print(f"Warning: {warning}", file=sys.stderr)
+        _enable_reconcile_after_success()
     print(f"Reload successful: {document.digest[:12]}")
     return 0
 
@@ -337,7 +505,7 @@ def command_reconcile(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="nat", description="Configuration-driven NAT manager")
+    parser = argparse.ArgumentParser(prog="nat", description="NATBridge configuration-driven NAT manager")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="list configured mappings").set_defaults(func=command_list)
 
@@ -359,7 +527,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     passwd = commands.add_parser("passwd", help="toggle HTTP password protection")
     passwd.add_argument("selector", nargs="?")
-    passwd.add_argument("state", nargs="?", choices=("on", "off"))
+    passwd.add_argument("state", nargs="?")
     passwd.add_argument("-y", "--yes", action="store_true")
     passwd.set_defaults(func=command_passwd)
 

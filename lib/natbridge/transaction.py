@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from .io import atomic_write, stage_file
-from .nft import actual_digest, apply_nft, check_nft, generate_nft, remove_managed_table
+from .nft import apply_nft, check_nft, generate_nft, remove_managed_table, runtime_rule_errors
 from .parser import Document, parse_file
 from .paths import (
     ACTIVE_CONFIG_PATH,
@@ -18,6 +18,7 @@ from .paths import (
     LAST_GOOD_NFT_PATH,
     LAST_GOOD_PATH,
     REJECTED_DIR,
+    RUN_DIR,
     TRANSACTION_PATH,
 )
 from .routing import (
@@ -53,7 +54,7 @@ def prepare(document: Document) -> Prepared:
     _prevalidate_auth_listeners(document)
     plan = build_plan(document, validation.interfaces)
     nft_text = generate_nft(document, marks(plan), validation.interfaces)
-    nft_path = stage_file(Path("/run/nat-forward"), "candidate.nft", nft_text)
+    nft_path = stage_file(RUN_DIR, "candidate.nft", nft_text)
     try:
         check_nft(nft_path)
     except Exception:
@@ -62,16 +63,25 @@ def prepare(document: Document) -> Prepared:
     return Prepared(document, validation, plan, nft_text, nft_path)
 
 
+def check_candidate(document: Document) -> tuple[ValidationReport, list[RouteEntry]]:
+    """Perform all non-mutating candidate checks, including nft syntax validation."""
+    prepared = prepare(document)
+    try:
+        return prepared.validation, prepared.plan
+    finally:
+        prepared.nft_path.unlink(missing_ok=True)
+
+
 def _prevalidate_auth_listeners(document: Document) -> None:
     protected = {(rule.public_ip, rule.public_port) for rule in document.rules if rule.password}
     if not protected:
         return
     pid_result = run(
-        ["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", "nofrp0-auth-gateway.service"],
+        ["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", "natbridge-auth.service"],
         check=False,
     )
     current_pid = pid_result.stdout.strip()
-    sockets = run(["/usr/sbin/ss", "-H", "-ltnp"]).stdout.splitlines()
+    sockets = run(["/usr/bin/ss", "-H", "-ltnp"]).stdout.splitlines()
     conflicts: list[str] = []
     for line in sockets:
         fields = line.split()
@@ -111,9 +121,9 @@ def _write_state(document: Document, plan: list[RouteEntry]) -> None:
 
 
 def _restart_auth() -> None:
-    run(["/usr/bin/systemctl", "restart", "nofrp0-auth-gateway.service"])
+    run(["/usr/bin/systemctl", "restart", "natbridge-auth.service"])
     active = run(
-        ["/usr/bin/systemctl", "is-active", "nofrp0-auth-gateway.service"],
+        ["/usr/bin/systemctl", "is-active", "natbridge-auth.service"],
         check=False,
     )
     if active.stdout.strip() != "active":
@@ -143,8 +153,11 @@ def _verify_auth(document: Document) -> list[str]:
 
 def verify_runtime(document: Document, plan: list[RouteEntry]) -> list[str]:
     errors: list[str] = []
-    if actual_digest() != document.digest:
-        errors.append("managed nftables table does not match the applied configuration")
+    validation = validate_document(document, require_interfaces=True)
+    if not validation.ok:
+        errors.extend(validation.errors)
+    else:
+        errors.extend(runtime_rule_errors(document, marks(plan), validation.interfaces))
     errors.extend(verify_plan(plan))
     errors.extend(_verify_auth(document))
     return errors
@@ -154,17 +167,17 @@ def _backup_successful(document: Document | None) -> Path | None:
     if document is None:
         return None
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    existing = sorted(BACKUP_DIR.glob("rules.conf.*"), key=lambda item: item.stat().st_mtime)
+    existing = sorted(BACKUP_DIR.glob("rules.conf.*"))
     if existing:
         try:
             if parse_file(existing[-1]).digest == document.digest:
                 return
         except Exception:
             pass
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     target = BACKUP_DIR / f"rules.conf.{stamp}.{document.digest[:8]}"
     atomic_write(target, document.render(), mode=0o600)
-    existing = sorted(BACKUP_DIR.glob("rules.conf.*"), key=lambda item: item.stat().st_mtime)
+    existing = sorted(BACKUP_DIR.glob("rules.conf.*"))
     for old in existing[:-5]:
         old.unlink()
     return target
@@ -172,7 +185,7 @@ def _backup_successful(document: Document | None) -> Path | None:
 
 def _save_rejected(document: Document, reason: str) -> Path:
     REJECTED_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = REJECTED_DIR / f"rules.conf.{stamp}.{document.digest[:8]}.rejected"
     atomic_write(path, document.render() + f"# rejected: {reason}\n", mode=0o600)
     return path
@@ -180,7 +193,7 @@ def _save_rejected(document: Document, reason: str) -> Path:
 
 def reject_raw_and_restore(raw: str, reason: str) -> Path:
     REJECTED_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = REJECTED_DIR / f"rules.conf.{stamp}.invalid.rejected"
     suffix = "" if raw.endswith("\n") else "\n"
     atomic_write(path, raw + suffix + f"# rejected: {reason.replace(chr(10), '; ')}\n", mode=0o600)

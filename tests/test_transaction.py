@@ -7,13 +7,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from nat_forward.parser import parse_text
-from nat_forward.transaction import ApplyError, Prepared, commit
-from nat_forward.validate import ValidationReport
+from natbridge.parser import parse_text
+from natbridge.transaction import ApplyError, Prepared, _backup_successful, commit
+from natbridge.validate import ValidationReport
 
 
-OLD = "8.138.210.123:20000 -> 192.168.1.100:80 protocol:tcp pw:y\n"
-NEW = "8.138.210.123:20001 -> 192.168.1.101:88 protocol:tcp pw:y\n"
+OLD = "1.1.1.1:20000 -> 10.0.0.100:80 protocol:tcp pw:y\n"
+NEW = "1.1.1.1:20001 -> 10.0.0.101:88 protocol:tcp pw:y\n"
 
 
 class TransactionTests(unittest.TestCase):
@@ -32,7 +32,7 @@ class TransactionTests(unittest.TestCase):
 
     def _patch_paths(self, stack: ExitStack, paths: dict[str, Path]) -> None:
         for name, path in paths.items():
-            stack.enter_context(patch(f"nat_forward.transaction.{name}", path))
+            stack.enter_context(patch(f"natbridge.transaction.{name}", path))
 
     def _initialize(self, paths: dict[str, Path]) -> None:
         for name in ("CONFIG_PATH", "ACTIVE_CONFIG_PATH", "LAST_GOOD_PATH"):
@@ -51,11 +51,11 @@ class TransactionTests(unittest.TestCase):
             staged.write_text("new nft\n")
             candidate = parse_text(NEW)
             prepared = Prepared(candidate, ValidationReport(), [], "new nft\n", staged)
-            stack.enter_context(patch("nat_forward.transaction.prepare", return_value=prepared))
-            stack.enter_context(patch("nat_forward.transaction._restart_auth"))
-            stack.enter_context(patch("nat_forward.transaction.apply_plan"))
-            stack.enter_context(patch("nat_forward.transaction.apply_nft"))
-            stack.enter_context(patch("nat_forward.transaction.verify_runtime", return_value=[]))
+            stack.enter_context(patch("natbridge.transaction.prepare", return_value=prepared))
+            stack.enter_context(patch("natbridge.transaction._restart_auth"))
+            stack.enter_context(patch("natbridge.transaction.apply_plan"))
+            stack.enter_context(patch("natbridge.transaction.apply_nft"))
+            stack.enter_context(patch("natbridge.transaction.verify_runtime", return_value=[]))
 
             commit(candidate, config_already_written=False)
 
@@ -76,16 +76,16 @@ class TransactionTests(unittest.TestCase):
             staged.write_text("new nft\n")
             candidate = parse_text(NEW)
             prepared = Prepared(candidate, ValidationReport(), [], "new nft\n", staged)
-            stack.enter_context(patch("nat_forward.transaction.prepare", return_value=prepared))
-            stack.enter_context(patch("nat_forward.transaction._restart_auth"))
-            stack.enter_context(patch("nat_forward.transaction.apply_plan"))
+            stack.enter_context(patch("natbridge.transaction.prepare", return_value=prepared))
+            stack.enter_context(patch("natbridge.transaction._restart_auth"))
+            stack.enter_context(patch("natbridge.transaction.apply_plan"))
 
             def apply(path: Path) -> None:
                 if path == staged:
                     raise RuntimeError("simulated nft failure")
 
-            stack.enter_context(patch("nat_forward.transaction.apply_nft", side_effect=apply))
-            stack.enter_context(patch("nat_forward.transaction.verify_runtime", return_value=[]))
+            stack.enter_context(patch("natbridge.transaction.apply_nft", side_effect=apply))
+            stack.enter_context(patch("natbridge.transaction.verify_runtime", return_value=[]))
 
             with self.assertRaisesRegex(ApplyError, "previous last-good state restored"):
                 commit(candidate, config_already_written=False)
@@ -94,6 +94,20 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(paths["ACTIVE_CONFIG_PATH"].read_text(), OLD)
             self.assertEqual(len(list(paths["BACKUP_DIR"].glob("rules.conf.*"))), 0)
             self.assertEqual(len(list(paths["REJECTED_DIR"].glob("*.rejected"))), 1)
+
+    def test_successful_backup_history_rotates_to_five(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            backup_dir = Path(temporary) / "backups"
+            with patch("natbridge.transaction.BACKUP_DIR", backup_dir):
+                for index in range(6):
+                    document = parse_text(
+                        f"# version {index}\n"
+                        f"1.1.1.1:{20000 + index} -> 10.0.0.100:80 protocol:tcp pw:y\n"
+                    )
+                    _backup_successful(document)
+            backups = sorted(backup_dir.glob("rules.conf.*"))
+            self.assertEqual(len(backups), 5)
+            self.assertFalse(any("version 0" in path.read_text() for path in backups))
 
 
 if __name__ == "__main__":

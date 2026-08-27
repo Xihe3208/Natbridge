@@ -1,0 +1,18 @@
+html, body { height: 100%; margin: 0; }
+body { background: #000; color: #e8e8e8; font-family: sans-serif; display: grid; place-items: center; padding: 24px; box-sizing: border-box; overflow: hidden; }
+#dot-background { position: fixed; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; background: #000; z-index: 0; }
+.card { position: relative; z-index: 1; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; width: min(100%, 420px); height: 230px; padding: 28px 30px; box-sizing: border-box; border: 1px solid rgba(255,255,255,.12); border-radius: 14px; background: rgba(3,3,3,.74); box-shadow: 0 18px 60px rgba(0,0,0,.42); backdrop-filter: blur(3px); overflow: hidden; }
+.card h2 { grid-row: 1; text-align: center; margin: 0; font-weight: 500; letter-spacing: .08em; }
+.card form { grid-row: 3; align-self: end; }
+input, button { box-sizing: border-box; font-size: 16px; padding: 11px; width: 100%; margin: 8px 0; border-radius: 7px; }
+input { color: #f2f2f2; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.22); outline: none; }
+input:focus { border-color: rgba(255,255,255,.62); box-shadow: 0 0 0 3px rgba(255,255,255,.08); }
+button { color: #090909; background: #e8e8e8; border: 0; cursor: pointer; }
+button:hover { background: #fff; }
+.error { grid-row: 2; align-self: center; height: 40px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; color: #a83e48; text-align: center; margin: 0; opacity: 0; }
+.error-state { height: 248px; animation: card-error-expand .48s cubic-bezier(.22,.61,.36,1) both; }
+.error-state .error { animation: error-fade-in .3s ease .48s both; }
+@keyframes card-error-expand { from { height: 230px; } to { height: 248px; } }
+@keyframes error-fade-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .error-state { animation: none; height: 248px; } .error-state .error { animation: none; opacity: 1; } }
+@media (max-width: 480px) { .card { padding: 24px 20px; } }
