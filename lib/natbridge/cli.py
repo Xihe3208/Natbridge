@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 
 from .io import locked
+from .cleanup import CleanupError, cleanup_for_uninstall
 from .model import ALL_INTERFACES, Rule, expand_rule
 from .parser import ConfigError, Document, parse_file, parse_text
 from .paths import (
@@ -31,6 +33,7 @@ from .validate import validate_document
 
 
 VERSION_PATH = Path("/opt/natbridge/VERSION")
+PACKAGE_NAME = "natbridge"
 
 
 def _version_text() -> str:
@@ -53,12 +56,12 @@ def _rule_from_text(text: str) -> Rule:
     return document.rules[0].without_line_number()
 
 
-def _confirm(prompt: str, *, assume_yes: bool = False) -> bool:
+def _confirm(prompt: str, *, assume_yes: bool = False, suffix: str = " (y/n): ") -> bool:
     if assume_yes:
         return True
     if not sys.stdin.isatty():
         return False
-    return input(f"{prompt} (y/n): ").strip().lower() in {"y", "yes"}
+    return input(f"{prompt}{suffix}").strip().lower() in {"y", "yes"}
 
 
 def _select(document: Document, selector: str) -> int:
@@ -599,6 +602,66 @@ def command_reconcile(_: argparse.Namespace) -> int:
     return 0
 
 
+def _uninstall_confirmation(*, keep_configuration: bool) -> bool:
+    print("\nYou are about to uninstall NATBridge.")
+    if keep_configuration:
+        print(
+            "Persistent configuration and the authentication secret will be kept.\n"
+            "All NATBridge services and active networking state (nftables, DNAT,\n"
+            "marks, policy routing, routes, and listeners) will be removed immediately."
+        )
+    else:
+        print(
+            "WARNING: This will completely remove NATBridge and all NATBridge-owned data.\n"
+            "Configuration, rules, persistent state, authentication secrets, and\n"
+            "runtime data will be permanently deleted. Active networking state\n"
+            "will also be removed immediately. This action cannot be undone."
+        )
+    return _confirm("Continue?", assume_yes=False, suffix=" [y/N]: ")
+
+
+def _package_is_installed() -> bool:
+    result = run(
+        ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", PACKAGE_NAME],
+        check=False,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "installed"
+
+
+def _remove_package(*, keep_configuration: bool) -> None:
+    if not _package_is_installed():
+        return
+    environment = os.environ.copy()
+    environment["NATBRIDGE_REMOVE_KEEP_CONFIG"] = "1" if keep_configuration else "0"
+    result = run(
+        ["/usr/bin/dpkg", "--remove", PACKAGE_NAME],
+        check=False,
+        env=environment,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise CommandError(f"package removal failed: {detail}")
+
+
+def command_uninstall(_: argparse.Namespace) -> int:
+    print("[1] Uninstall NATBridge but keep configuration")
+    print("[2] Completely remove NATBridge and all data")
+    selection = input("Select: ").strip()
+    if selection not in {"1", "2"}:
+        print("Uninstall cancelled.")
+        return 1
+    keep_configuration = selection == "1"
+    if not _uninstall_confirmation(keep_configuration=keep_configuration):
+        print("Uninstall cancelled.")
+        return 1
+
+    with locked(exclusive=True):
+        cleanup_for_uninstall(keep_configuration=keep_configuration)
+        _remove_package(keep_configuration=keep_configuration)
+    print("NATBridge uninstalled; configuration kept." if keep_configuration else "NATBridge completely removed.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nat", description="NATBridge configuration-driven NAT manager")
     parser.add_argument("--version", action="version", version=_version_text())
@@ -630,6 +693,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("reload", help="explicitly apply rules.conf").set_defaults(func=command_reload)
     commands.add_parser("check", help="validate configuration and runtime").set_defaults(func=command_check)
     commands.add_parser("status", help="show configuration and runtime status").set_defaults(func=command_status)
+    commands.add_parser("uninstall", help="stop, clean up, and uninstall NATBridge").set_defaults(func=command_uninstall)
     return parser
 
 
@@ -640,6 +704,6 @@ def main(argv: list[str] | None = None) -> int:
             return command_reconcile(argparse.Namespace())
         args = build_parser().parse_args(effective_argv)
         return int(args.func(args))
-    except (ApplyError, CommandError, ConfigError, TimeoutError, ValueError, OSError) as error:
+    except (ApplyError, CleanupError, CommandError, ConfigError, TimeoutError, ValueError, OSError) as error:
         print(f"nat: {error}", file=sys.stderr)
         return 1

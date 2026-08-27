@@ -1,0 +1,11 @@
+[auth]
+# Defaults are installation-neutral and do not depend on a legacy deployment.
+cookie_name = NATBridgeAccess
+login_path = /auth/login
+static_prefix = /auth/static/
+server_version = NATBridgeAuthGateway/0.1.3
+cookie_lifetime = 300
+max_attempts = 5
+attempt_window = 300
+upstream_timeout = 15
+max_login_body_size = 1024

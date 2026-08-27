@@ -1,0 +1,180 @@
+"""Shared NATBridge service, networking, and runtime-data cleanup."""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+from pathlib import Path
+
+from .nft import remove_managed_table
+from .paths import (
+    AUTH_RUNTIME_DIR,
+    CONFIG_DIR,
+    MARK_BASE,
+    MAX_INTERFACES,
+    RUN_DIR,
+    STATE_DIR,
+)
+from .routing import cleanup_owned
+from .system import run
+
+
+SERVICE_UNITS = (
+    "natbridge-auth.service",
+    "natbridge-reconcile.timer",
+    "natbridge.service",
+)
+CONNTRACK_PATH = "/usr/sbin/conntrack"
+MARK_MASK = "0xffffffff"
+MAX_MARKS = MAX_INTERFACES
+
+
+class CleanupError(RuntimeError):
+    pass
+
+
+def _missing_unit(result: object) -> bool:
+    stderr = getattr(result, "stderr", "")
+    stdout = getattr(result, "stdout", "")
+    detail = f"{stderr}\n{stdout}".lower()
+    return any(
+        phrase in detail
+        for phrase in (
+            "not loaded",
+            "not found",
+            "not-found",
+            "no such file",
+            "not installed",
+            "does not exist",
+        )
+    )
+
+
+def stop_services() -> list[str]:
+    """Stop and disable NATBridge units, ignoring already absent units."""
+    errors: list[str] = []
+    for unit in SERVICE_UNITS:
+        try:
+            result = run(["/usr/bin/systemctl", "stop", unit], check=False)
+        except OSError as error:
+            errors.append(f"stop {unit}: {error}")
+            continue
+        if result.returncode and not _missing_unit(result):
+            errors.append(f"stop {unit}: {result.stderr.strip() or result.stdout.strip()}")
+
+    for unit in ("natbridge-auth.service", "natbridge-reconcile.timer"):
+        try:
+            result = run(["/usr/bin/systemctl", "disable", unit], check=False)
+        except OSError as error:
+            errors.append(f"disable {unit}: {error}")
+            continue
+        if result.returncode and not _missing_unit(result):
+            errors.append(f"disable {unit}: {result.stderr.strip() or result.stdout.strip()}")
+    return errors
+
+
+def _clear_conntrack_marks() -> list[str]:
+    """Delete NATBridge-owned conntrack entries so old NAT mappings stop now."""
+    errors: list[str] = []
+    for index in range(MAX_MARKS):
+        mark = hex(MARK_BASE + index)
+        try:
+            result = run(
+                [CONNTRACK_PATH, "-D", "--mark", f"{mark}/{MARK_MASK}"],
+                check=False,
+            )
+        except FileNotFoundError:
+            # Older/manual installations may not have conntrack-tools. The
+            # nftables table and policy state are still cleaned below.
+            return errors
+        except OSError as error:
+            errors.append(f"clear conntrack mark {mark}: {error}")
+            continue
+        if result.returncode and result.stderr.strip() and "0 flow entries" not in result.stderr.lower():
+            errors.append(f"clear conntrack mark {mark}: {result.stderr.strip()}")
+    return errors
+
+
+def cleanup_network() -> list[str]:
+    """Remove only the nftables table and policy-routing resources owned by NATBridge."""
+    errors: list[str] = []
+    try:
+        errors.extend(_clear_conntrack_marks())
+    except Exception as error:
+        errors.append(f"clear NATBridge conntrack state: {error}")
+    try:
+        remove_managed_table()
+    except Exception as error:
+        errors.append(f"remove NATBridge nftables table: {error}")
+    try:
+        cleanup_owned()
+    except Exception as error:
+        errors.append(f"remove NATBridge policy routing: {error}")
+    return errors
+
+
+def _remove_children_except(directory: Path, preserved: set[Path]) -> None:
+    if not directory.exists():
+        return
+    for child in directory.iterdir():
+        if child in preserved:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+
+
+def remove_runtime_data(*, keep_configuration: bool) -> None:
+    """Remove generated/transaction/runtime data, optionally preserving config and secret."""
+    if RUN_DIR.exists():
+        shutil.rmtree(RUN_DIR)
+    if AUTH_RUNTIME_DIR.exists():
+        shutil.rmtree(AUTH_RUNTIME_DIR)
+
+    if not keep_configuration:
+        if CONFIG_DIR.exists():
+            shutil.rmtree(CONFIG_DIR)
+        if STATE_DIR.exists():
+            shutil.rmtree(STATE_DIR)
+        return
+
+    # rules.conf and natbridge.conf are the only persistent configuration
+    # under /etc/natbridge. The auth secret is long-lived configuration; all
+    # active/last-good/generated/backup/rejected/applied files are runtime state.
+    secret = STATE_DIR / "auth" / "secret"
+    if STATE_DIR.exists():
+        auth_dir = secret.parent
+        _remove_children_except(auth_dir, {secret})
+        for child in list(STATE_DIR.iterdir()):
+            if child != auth_dir:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink(missing_ok=True)
+    if secret.exists():
+        secret.chmod(0o600)
+
+
+def cleanup_for_uninstall(*, keep_configuration: bool) -> None:
+    """Stop services and clear all NATBridge runtime state before package removal."""
+    errors = stop_services()
+    errors.extend(cleanup_network())
+    if errors:
+        raise CleanupError("NATBridge cleanup failed:\n" + "\n".join(errors))
+    remove_runtime_data(keep_configuration=keep_configuration)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Clean NATBridge runtime state")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--keep-config", action="store_true")
+    mode.add_argument("--remove-all", action="store_true")
+    args = parser.parse_args(argv)
+    keep_configuration = args.keep_config
+    cleanup_for_uninstall(keep_configuration=keep_configuration)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

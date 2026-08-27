@@ -2,6 +2,7 @@ from pathlib import Path
 
 
 CONFIG_PATH = Path("/etc/natbridge/rules.conf")
+CONFIG_DIR = Path("/etc/natbridge")
 STATE_DIR = Path("/var/lib/natbridge")
 GENERATED_DIR = STATE_DIR / "generated"
 GENERATED_NFT_PATH = GENERATED_DIR / "nftables.nft"
@@ -13,6 +14,7 @@ TRANSACTION_PATH = STATE_DIR / "transaction.json"
 BACKUP_DIR = STATE_DIR / "backups"
 REJECTED_DIR = STATE_DIR / "rejected"
 RUN_DIR = Path("/run/natbridge")
+AUTH_RUNTIME_DIR = Path("/run/natbridge-auth")
 LOCK_PATH = RUN_DIR / "transaction.lock"
 
 NFT_TABLE = "natbridge"

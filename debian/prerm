@@ -1,6 +1,19 @@
 #!/bin/sh
 set -e
 
+case "$1" in
+    remove|deconfigure)
+        keep_config=${NATBRIDGE_REMOVE_KEEP_CONFIG:-0}
+        cleanup_mode=--remove-all
+        if [ "$keep_config" = 1 ]; then
+            cleanup_mode=--keep-config
+        fi
+        if [ -f /opt/natbridge/lib/natbridge/cleanup.py ]; then
+            PYTHONPATH=/opt/natbridge/lib /usr/bin/python3 -m natbridge.cleanup "$cleanup_mode"
+        fi
+        ;;
+esac
+
 #DEBHELPER#
 
 exit 0

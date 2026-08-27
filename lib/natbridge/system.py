@@ -14,8 +14,14 @@ class CommandError(RuntimeError):
 IPV4_FORWARDING_PATH = Path("/proc/sys/net/ipv4/ip_forward")
 
 
-def run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(argv, input=input_text, text=True, capture_output=True)
+def run(
+    argv: list[str],
+    *,
+    check: bool = True,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(argv, input=input_text, text=True, capture_output=True, env=env)
     if check and result.returncode:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
         raise CommandError(f"{' '.join(argv)}: {detail}")

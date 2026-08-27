@@ -1,8 +1,10 @@
-natbridge (0.1.3) unstable; urgency=medium
+natbridge (0.1.4) unstable; urgency=medium
 
   * Stream authenticated HTTP responses with bounded memory usage.
   * Preserve HTTP response framing and Range responses through the gateway.
   * Add WebSocket upgrade tunneling and streaming proxy integration tests.
+  * Add idempotent runtime cleanup and the nat uninstall command.
+  * Make package remove and purge completely remove NATBridge data.
 
  -- NATBridge Maintainers <natbridge-maintainers@example.invalid>  Fri, 28 Aug 2026 00:20:00 +0800
 

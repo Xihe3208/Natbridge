@@ -72,6 +72,11 @@ nat reload
 
 `natbridge-reconcile.timer` 只恢复已经成功部署的 active/last-good，绝不自动应用尚未执行 `nat reload` 的期望配置。
 
+`nat uninstall` 会先让用户选择卸载模式，再展示影响并进行一次安全默认值为
+`[y/N]` 的二次确认。模式 1 删除程序和全部运行时状态，但保留
+`/etc/natbridge/` 配置以及 `/var/lib/natbridge/auth/secret`；模式 2 另外删除
+这些配置和认证数据。取消确认不会停止服务或改变任何网络状态。
+
 ## CLI
 
 ```text
@@ -83,6 +88,7 @@ nat passwd
 nat reload
 nat check
 nat status
+nat uninstall
 ```
 
 所有写操作共享 `/run/natbridge/transaction.lock`，并执行候选生成、验证、认证更新、routing 更新、nftables 应用和最终运行态验证。失败候选进入 `/var/lib/natbridge/rejected/`；只有成功提交才生成最近五份历史备份。
@@ -102,6 +108,10 @@ nat status
 ## nftables 与策略路由
 
 只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。NATBridge 拥有 `table ip natbridge`、自己的 mark 范围、策略规则优先级和路由表范围。
+当前保留范围为 mark `0x4e00`--`0x4e63`、策略规则优先级 `12000`--`12099`、
+路由表 `20100`--`20199`。卸载只删除 NATBridge 自己的 nftables table、精确匹配
+这些 mark/priority/table 的 policy rule，并清理专用 route table；不会使用全局
+`nft flush ruleset`、`ip rule flush` 或清空其他 route table。
 
 成功部署的 nftables 派生文件保存在 `/var/lib/natbridge/generated/nftables.nft`，不得手工编辑。使用 `nat check` 检查漂移，使用 `nat reload` 显式部署。
 
@@ -139,20 +149,20 @@ NATBridge 当前发布目标为 Debian 13 amd64。普通用户优先直接安装
 
 ### 首选：安装 GitHub Release
 
-打开 [v0.1.3 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.3)，下载附件 `natbridge_0.1.3_amd64.deb`，然后在下载目录执行：
+打开 [v0.1.4 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.4)，下载附件 `natbridge_0.1.4_amd64.deb`，然后在下载目录执行：
 
 ```bash
-sha256sum natbridge_0.1.3_amd64.deb
+sha256sum natbridge_0.1.4_amd64.deb
 # 应为：待发布包构建后以 `dist/SHA256SUMS` 为准
-sudo apt install ./natbridge_0.1.3_amd64.deb
+sudo apt install ./natbridge_0.1.4_amd64.deb
 ```
 
 也可以直接下载 Release 附件：
 
 ```bash
-curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.3/natbridge_0.1.3_amd64.deb
-sha256sum natbridge_0.1.3_amd64.deb
-sudo apt install ./natbridge_0.1.3_amd64.deb
+curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.4/natbridge_0.1.4_amd64.deb
+sha256sum natbridge_0.1.4_amd64.deb
+sudo apt install ./natbridge_0.1.4_amd64.deb
 ```
 
 安装后可直接使用：
@@ -165,13 +175,20 @@ sudo nat status
 
 配置端口映射后，使用 `nat check` 检查，使用 `nat reload` 显式部署。需要网页密码认证的规则使用 `pw:y`（只支持 HTTP over TCP），再运行 `sudo nat passwd` 设置认证密码；认证密钥由安装脚本生成并保存在 `/var/lib/natbridge/auth/secret`，不会进入 Git 仓库。
 
-卸载软件但保留配置和运行数据：
+卸载软件但保留 NATBridge 配置：
 
 ```bash
-sudo apt remove natbridge
+sudo nat uninstall
+# 选择 [1]，然后在二次确认中输入 y
 ```
 
-`sudo apt purge natbridge` 会移除 Debian 管理的配置文件；`/var/lib/natbridge/` 中的认证 secret、已部署状态、备份和 rejected 数据不会由本包的卸载脚本主动删除。重新安装时，已有配置、secret 和运行数据会保留。
+`nat uninstall` 的模式 1 会保留规则、认证配置和认证 secret，但不会保留
+active/last-good、生成的 nftables、备份、rejected 或 applied runtime state。
+
+本项目不采用 Debian 默认的 remove/purge 语义：`sudo apt remove natbridge`
+和 `sudo apt purge natbridge` 都会停止服务、删除 NATBridge 自己的 nftables
+与 policy routing 状态，并删除 `/etc/natbridge/`、`/var/lib/natbridge/`、
+`/run/natbridge/` 及认证数据。它们始终是完全删除；包管理流程不询问交互确认。
 
 ### 开发者：从源码构建 `.deb`
 
@@ -183,7 +200,7 @@ sudo apt install --no-install-recommends debhelper-compat dpkg-dev git iproute2 
 sudo git clone git@github.com:Xihe3208/natbridge.git /opt/natbridge
 cd /opt/natbridge
 ./build-deb.sh
-sudo apt install ./dist/natbridge_0.1.3_amd64.deb
+sudo apt install ./dist/natbridge_0.1.4_amd64.deb
 ```
 
 如果仓库已经 clone 到 `/opt/natbridge`，从 `cd /opt/natbridge` 开始即可。构建脚本会校验 `VERSION` 与 Debian changelog 一致，并生成 `dist/SHA256SUMS`。
@@ -191,7 +208,7 @@ sudo apt install ./dist/natbridge_0.1.3_amd64.deb
 后续版本使用对应的包文件升级，例如：
 
 ```bash
-sudo apt install ./dist/natbridge_0.1.3_amd64.deb
+sudo apt install ./dist/natbridge_0.1.4_amd64.deb
 ```
 
 首次安装会创建空的 `/etc/natbridge/rules.conf`、安全默认的 `/etc/natbridge/natbridge.conf`，以及 `/var/lib/natbridge/` 下的认证、生成文件、备份和 rejected 目录。不会预置真实 NAT 规则；认证 secret 在缺失时生成并保持 `0600` 权限。`natbridge-auth.service` 和 `natbridge-reconcile.timer` 默认启用，`natbridge.service` 是按需执行的 oneshot 恢复单元。

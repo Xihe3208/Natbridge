@@ -1,6 +1,38 @@
 #!/bin/sh
 set -e
 
+case "$1" in
+    remove|purge)
+        if [ "${NATBRIDGE_REMOVE_KEEP_CONFIG:-0}" != 1 ]; then
+            rm -rf -- /etc/natbridge /var/lib/natbridge /run/natbridge /run/natbridge-auth
+        else
+            # Keep only the user configuration and long-lived auth secret.
+            rm -f -- /var/lib/natbridge/active.conf \
+                /var/lib/natbridge/last-good.conf \
+                /var/lib/natbridge/last-good.nft \
+                /var/lib/natbridge/applied.json \
+                /var/lib/natbridge/transaction.json \
+                /var/lib/natbridge/generated/nftables.nft
+            rm -rf -- /var/lib/natbridge/backups /var/lib/natbridge/rejected \
+                /run/natbridge /run/natbridge-auth
+            if [ -d /var/lib/natbridge/auth ]; then
+                find /var/lib/natbridge/auth -mindepth 1 -maxdepth 1 ! -name secret -exec rm -rf -- {} +
+            fi
+        fi
+        # Python may create caches below the package's private installation
+        # tree while commands run. They are not tracked by dpkg.
+        if [ -d /opt/natbridge ]; then
+            find /opt/natbridge -type d -name __pycache__ -prune -exec rm -rf -- {} +
+            find /opt/natbridge -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+            find /opt/natbridge -depth -type d -empty -delete
+        fi
+        # dpkg removes package files but may leave the now-empty installation
+        # directory. Never remove it recursively if anything else is there.
+        rmdir --ignore-fail-on-non-empty /opt/natbridge 2>/dev/null || true
+        /usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true
+        ;;
+esac
+
 #DEBHELPER#
 
 exit 0

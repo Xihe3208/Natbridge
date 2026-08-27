@@ -11,6 +11,15 @@ case "$1" in
         install -d -m 0700 /var/lib/natbridge/rejected
         install -d -m 0700 /run/natbridge
 
+        # dpkg can retain conffile metadata after a complete remove. Restore
+        # only missing defaults on a later install; never overwrite user data.
+        if [ ! -e /etc/natbridge/rules.conf ]; then
+            install -m 0640 /usr/share/natbridge/rules.conf.default /etc/natbridge/rules.conf
+        fi
+        if [ ! -e /etc/natbridge/natbridge.conf ]; then
+            install -m 0644 /usr/share/natbridge/natbridge.conf.default /etc/natbridge/natbridge.conf
+        fi
+
         secret=/var/lib/natbridge/auth/secret
         if [ ! -e "$secret" ]; then
             umask 077
@@ -21,6 +30,12 @@ case "$1" in
         # Direct pw:n mappings require IPv4 forwarding immediately after
         # installation; the sysctl.d file makes this persistent across boot.
         /usr/sbin/sysctl -w net.ipv4.ip_forward=1 >/dev/null
+
+        # nat uninstall --keep-config disables the units as part of removing
+        # the package. A later reinstall must restore NATBridge's normal
+        # default: the auth gateway and reconcile timer are enabled.
+        /usr/bin/systemctl enable --now natbridge-auth.service natbridge-reconcile.timer \
+            >/dev/null 2>&1 || true
         ;;
 esac
 
