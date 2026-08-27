@@ -30,7 +30,7 @@ from .routing import (
     serialize_plan,
     verify_plan,
 )
-from .system import run
+from .system import ensure_ipv4_forwarding, run
 from .validate import ValidationReport, validate_document
 
 
@@ -102,6 +102,11 @@ def _prevalidate_auth_listeners(document: Document) -> None:
                 conflicts.append(f"{public_ip}:{public_port} is already listened on by {process or 'another process'}")
     if conflicts:
         raise ApplyError("authentication listener preflight failed:\n" + "\n".join(conflicts))
+
+
+def _ensure_forwarding_if_needed(document: Document) -> None:
+    if any(not rule.password for rule in document.rules):
+        ensure_ipv4_forwarding()
 
 
 def _state() -> dict[str, object]:
@@ -246,6 +251,7 @@ def commit(
     old_plan = _old_plan()
     try:
         prepared = prepare(document)
+        _ensure_forwarding_if_needed(document)
     except Exception as error:
         rejected = _save_rejected(document, str(error).replace("\n", "; "))
         if old_document is not None:
@@ -316,6 +322,7 @@ def reconcile_last_good() -> str:
         return document.digest
     prepared = prepare(document)
     try:
+        _ensure_forwarding_if_needed(document)
         atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o600)
         _restart_auth()
         apply_plan(prepared.plan)

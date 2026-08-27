@@ -8,3 +8,4 @@ systemd/*.service usr/lib/systemd/system
 systemd/*.timer usr/lib/systemd/system
 debian/rules.conf etc/natbridge
 debian/natbridge.conf etc/natbridge
+debian/sysctl.d/99-natbridge-ip-forward.conf etc/sysctl.d

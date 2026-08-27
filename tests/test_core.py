@@ -9,7 +9,7 @@ from natbridge.cli import _compress_ports, _rule_from_text, _split_values
 from natbridge.io import atomic_write, locked
 from natbridge.nft import generate_nft, runtime_rule_errors
 from natbridge.parser import ConfigError, parse_text
-from natbridge.system import InterfaceAddress
+from natbridge.system import InterfaceAddress, ensure_ipv4_forwarding
 from natbridge.validate import validate_document
 
 
@@ -76,6 +76,31 @@ class ParserTests(unittest.TestCase):
     def test_batch_split_and_port_ranges(self) -> None:
         self.assertEqual(_split_values(["1,3", "5"]), ["1", "3", "5"])
         self.assertEqual(_compress_ports([20005, 20001, 20002, 20004]), "20001-20002, 20004-20005")
+
+
+class ForwardingTests(unittest.TestCase):
+    def test_enables_forwarding_when_kernel_setting_is_off(self) -> None:
+        with (
+            patch(
+                "natbridge.system.IPV4_FORWARDING_PATH",
+                type("FakePath", (), {"read_text": staticmethod(lambda **_: next(values))})(),
+            ),
+            patch("natbridge.system.run") as run,
+        ):
+            values = iter(["0\n", "1\n"])
+            ensure_ipv4_forwarding()
+        run.assert_called_once_with(["/usr/sbin/sysctl", "-w", "net.ipv4.ip_forward=1"])
+
+    def test_does_not_touch_forwarding_when_already_enabled(self) -> None:
+        with (
+            patch(
+                "natbridge.system.IPV4_FORWARDING_PATH",
+                type("FakePath", (), {"read_text": staticmethod(lambda **_: "1\n")})(),
+            ),
+            patch("natbridge.system.run") as run,
+        ):
+            ensure_ipv4_forwarding()
+        run.assert_not_called()
 
 
 class GenerationTests(unittest.TestCase):

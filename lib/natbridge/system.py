@@ -3,11 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import ipaddress
 import json
+from pathlib import Path
 import subprocess
 
 
 class CommandError(RuntimeError):
     pass
+
+
+IPV4_FORWARDING_PATH = Path("/proc/sys/net/ipv4/ip_forward")
 
 
 def run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -16,6 +20,22 @@ def run(argv: list[str], *, check: bool = True, input_text: str | None = None) -
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
         raise CommandError(f"{' '.join(argv)}: {detail}")
     return result
+
+
+def ensure_ipv4_forwarding() -> None:
+    """Ensure the kernel can forward packets for direct DNAT mappings."""
+    try:
+        forwarding = IPV4_FORWARDING_PATH.read_text(encoding="ascii").strip()
+    except OSError as error:
+        raise CommandError(f"cannot read IPv4 forwarding state: {error}") from error
+    if forwarding != "1":
+        run(["/usr/sbin/sysctl", "-w", "net.ipv4.ip_forward=1"])
+    try:
+        forwarding = IPV4_FORWARDING_PATH.read_text(encoding="ascii").strip()
+    except OSError as error:
+        raise CommandError(f"cannot verify IPv4 forwarding state: {error}") from error
+    if forwarding != "1":
+        raise CommandError(f"IPv4 forwarding is {forwarding}, expected 1")
 
 
 @dataclass(frozen=True, slots=True)
