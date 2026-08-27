@@ -20,6 +20,7 @@ from .proxy import (
     relay_http_body,
     shutdown_write,
     socket_reader,
+    watch_client_disconnect,
 )
 from .templates import LoginTemplates
 
@@ -269,12 +270,23 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
             self.end_headers()
             self.wfile.flush()
             if can_stream_body:
-                relay_http_body(
-                    response,
-                    self.wfile,
-                    chunked=use_chunked,
-                    expected_length=expected_length,
+                client_stop = threading.Event()
+                client_monitor = threading.Thread(
+                    target=watch_client_disconnect,
+                    args=(self.connection, client_stop, upstream.abort),
+                    daemon=True,
                 )
+                client_monitor.start()
+                try:
+                    relay_http_body(
+                        response,
+                        self.wfile,
+                        chunked=use_chunked,
+                        expected_length=expected_length,
+                    )
+                finally:
+                    client_stop.set()
+                    client_monitor.join(timeout=1)
 
         def _proxy_websocket(self, upstream: UpstreamResponse) -> None:
             response = upstream.response

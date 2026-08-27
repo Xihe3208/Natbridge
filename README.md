@@ -116,6 +116,15 @@ NATBridge 配置。
 
 持续响应（例如 SSE）会在收到每个上游块后尽快发送。认证后的合法 WebSocket Upgrade 使用独立的原始 TCP 双向 tunnel，不解析或重新封装 WebSocket frame；认证仍然发生在 Upgrade 之前。
 
+认证配置中的上游超时分为两类：
+
+```ini
+upstream_connect_timeout = 15
+upstream_read_timeout = 0
+```
+
+`upstream_connect_timeout` 控制建立上游 TCP 连接并取得响应头的等待时间，默认 15 秒。`upstream_read_timeout` 控制响应建立后的两次数据到达之间的空闲时间，单位为秒；默认值 `0` 表示关闭该超时，因此 SSE、长轮询和慢速流式下载可以在很长时间没有新数据时保持连接。若业务需要限制普通响应的空闲时间，可以将其设为正数。旧配置中的 `upstream_timeout` 仍被接受，并作为 `upstream_connect_timeout` 的兼容值；同时设置新旧配置项时，以 `upstream_connect_timeout` 为准。WebSocket tunnel 始终不使用响应空闲超时。
+
 ## nftables 与策略路由
 
 只有 `pw:n` 规则生成 DNAT；`pw:y` 由认证网关监听并代理。`table ip natbridge`

@@ -7,5 +7,10 @@ server_version = NATBridgeAuthGateway/0.1.4
 cookie_lifetime = 300
 max_attempts = 5
 attempt_window = 300
-upstream_timeout = 15
+# Timeout for establishing the upstream TCP connection and receiving its
+# response headers. The legacy upstream_timeout key is also accepted.
+upstream_connect_timeout = 15
+# Idle response-stream timeout in seconds. 0 disables it for SSE, long
+# polling, and other responses that can remain quiet for an extended time.
+upstream_read_timeout = 0
 max_login_body_size = 1024

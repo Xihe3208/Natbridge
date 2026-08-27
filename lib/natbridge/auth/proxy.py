@@ -7,10 +7,12 @@ consumes it with bounded reads so large responses never become one in-memory
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import http.client
+import select
 import socket
+import threading
 
 from .config import GatewayConfig
 
@@ -90,7 +92,28 @@ class UpstreamResponse:
     connection: http.client.HTTPConnection
     response: http.client.HTTPResponse
 
+    def _socket(self) -> socket.socket | None:
+        response_socket = self.connection.sock
+        if response_socket is None and self.response.fp is not None:
+            raw_socket = getattr(getattr(self.response.fp, "raw", None), "_sock", None)
+            if isinstance(raw_socket, socket.socket):
+                response_socket = raw_socket
+        return response_socket
+
+    def abort(self) -> None:
+        """Interrupt an in-progress read without racing response.close()."""
+
+        response_socket = self._socket()
+        if response_socket is not None:
+            try:
+                response_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def close(self) -> None:
+        # Shutdown first so a blocking response read is interrupted before the
+        # file wrapper is closed by this request thread.
+        self.abort()
         self.response.close()
         self.connection.close()
 
@@ -128,7 +151,7 @@ def open_upstream(
     upstream_headers["X-Forwarded-Proto"] = "http"
 
     connection = http.client.HTTPConnection(
-        config.upstream_host, config.upstream_port, timeout=config.upstream_timeout
+        config.upstream_host, config.upstream_port, timeout=config.connect_timeout
     )
     try:
         encode_chunked = body is not None and not isinstance(body, (bytes, bytearray))
@@ -139,7 +162,18 @@ def open_upstream(
             headers=upstream_headers,
             encode_chunked=encode_chunked,
         )
-        return UpstreamResponse(connection, connection.getresponse())
+        response = connection.getresponse()
+        # HTTPConnection keeps its initial timeout on the socket.  Change it
+        # only after the response headers have arrived so a streaming body is
+        # not accidentally governed by the connect timeout.
+        response_socket = connection.sock
+        if response_socket is None and response.fp is not None:
+            raw_socket = getattr(getattr(response.fp, "raw", None), "_sock", None)
+            if isinstance(raw_socket, socket.socket):
+                response_socket = raw_socket
+        if response_socket is not None:
+            response_socket.settimeout(config.read_timeout)
+        return UpstreamResponse(connection, response)
     except BaseException:
         connection.close()
         raise
@@ -218,6 +252,36 @@ def socket_reader(socket_file: object) -> bytes:
     """Read one promptly available bounded block from a socket file."""
 
     return _read1(socket_file)
+
+
+def watch_client_disconnect(
+    client_socket: socket.socket,
+    stop_event: threading.Event,
+    on_disconnect: Callable[[], None],
+) -> None:
+    """Interrupt a silent upstream read when the downstream client is gone."""
+
+    while not stop_event.wait(0.1):
+        try:
+            readable, _, _ = select.select([client_socket], [], [], 0.1)
+        except (OSError, ValueError):
+            if not stop_event.is_set():
+                on_disconnect()
+            return
+        if not readable:
+            continue
+        try:
+            data = client_socket.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            if not stop_event.is_set():
+                on_disconnect()
+            return
+        if not data:
+            if not stop_event.is_set():
+                on_disconnect()
+            return
 
 
 def shutdown_write(sock: socket.socket) -> None:

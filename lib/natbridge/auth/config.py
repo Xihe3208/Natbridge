@@ -2,6 +2,7 @@
 
 import configparser
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 
@@ -34,8 +35,25 @@ class AuthConfig:
     attempt_window: int = 300
     secret_path: Path = Path("/var/lib/natbridge/auth/secret")
     template_dir: Path = Path("/opt/natbridge/web")
-    upstream_timeout: int = 15
+    # ``upstream_timeout`` remains as the legacy configuration/API name.  It
+    # is only used when the explicit connect timeout is not supplied.
+    upstream_timeout: float = 15
+    upstream_connect_timeout: float | None = None
+    # None means that an idle response stream is allowed to stay open.
+    upstream_read_timeout: float | None = None
     max_login_body_size: int = 1024
+
+    @property
+    def connect_timeout(self) -> float:
+        return (
+            self.upstream_connect_timeout
+            if self.upstream_connect_timeout is not None
+            else self.upstream_timeout
+        )
+
+    @property
+    def read_timeout(self) -> float | None:
+        return None if self.upstream_read_timeout in (None, 0) else self.upstream_read_timeout
 
 
 @dataclass(frozen=True)
@@ -52,6 +70,11 @@ def load_auth_config(path: Path | None = None) -> AuthConfig:
     if not parser.read(config_path, encoding="utf-8"):
         raise RuntimeError(f"cannot read NATBridge configuration: {config_path}")
     section = parser["auth"]
+    legacy_timeout = _read_timeout(section, "upstream_timeout", fallback=15, allow_zero=False)
+    connect_timeout = _read_timeout(
+        section, "upstream_connect_timeout", fallback=None, allow_zero=False
+    )
+    read_timeout = _read_timeout(section, "upstream_read_timeout", fallback=0, allow_zero=True)
     return AuthConfig(
         cookie_name=section["cookie_name"],
         login_path=section["login_path"],
@@ -61,9 +84,27 @@ def load_auth_config(path: Path | None = None) -> AuthConfig:
         max_attempts=section.getint("max_attempts", fallback=5),
         attempt_window=section.getint("attempt_window", fallback=300),
         secret_path=default_secret_path(),
-        upstream_timeout=section.getint("upstream_timeout", fallback=15),
+        upstream_timeout=legacy_timeout,
+        upstream_connect_timeout=connect_timeout,
+        upstream_read_timeout=read_timeout,
         max_login_body_size=section.getint("max_login_body_size", fallback=1024),
     )
+
+
+def _read_timeout(
+    section: configparser.SectionProxy,
+    name: str,
+    *,
+    fallback: float | None,
+    allow_zero: bool,
+) -> float | None:
+    if name not in section:
+        return fallback
+    value = section.getfloat(name)
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        requirement = "non-negative" if allow_zero else "greater than zero"
+        raise ValueError(f"[auth] {name} must be a finite {requirement} number")
+    return None if allow_zero and value == 0 else value
 
 
 AUTH_CONFIG = load_auth_config()

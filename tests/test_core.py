@@ -25,7 +25,7 @@ from natbridge.system import (
     sync_ipv4_forwarding,
     validate_ip_text,
 )
-from natbridge.auth.config import load_gateway_configs
+from natbridge.auth.config import load_auth_config, load_gateway_configs
 from natbridge.validate import validate_document
 
 
@@ -130,6 +130,41 @@ class ParserTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty selector"):
             _split_selectors(["1,,2"])
         self.assertEqual(_compress_ports([20005, 20001, 20002, 20004]), "20001-20002, 20004-20005")
+
+
+class AuthConfigTests(unittest.TestCase):
+    def test_legacy_upstream_timeout_remains_connect_timeout(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "natbridge.conf"
+        path.write_text(
+            "[auth]\n"
+            "cookie_name = cookie\n"
+            "login_path = /login\n"
+            "static_prefix = /static/\n"
+            "server_version = test\n"
+            "upstream_timeout = 7\n"
+            "upstream_read_timeout = 0\n",
+            encoding="utf-8",
+        )
+        config = load_auth_config(path)
+        self.assertEqual(config.connect_timeout, 7)
+        self.assertIsNone(config.upstream_read_timeout)
+
+    def test_explicit_connect_and_read_timeouts_are_independent(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "natbridge.conf"
+        path.write_text(
+            "[auth]\n"
+            "cookie_name = cookie\n"
+            "login_path = /login\n"
+            "static_prefix = /static/\n"
+            "server_version = test\n"
+            "upstream_timeout = 7\n"
+            "upstream_connect_timeout = 2.5\n"
+            "upstream_read_timeout = 1.25\n",
+            encoding="utf-8",
+        )
+        config = load_auth_config(path)
+        self.assertEqual(config.connect_timeout, 2.5)
+        self.assertEqual(config.upstream_read_timeout, 1.25)
 
 
 class ForwardingTests(unittest.TestCase):

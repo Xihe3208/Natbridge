@@ -4,10 +4,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 from pathlib import Path
+import select
 import socket
 import socketserver
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -177,7 +179,7 @@ class LoginIntegrationTest(unittest.TestCase):
 
 class GatewayIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.upstream: ThreadingHTTPServer | None = None
+        self.upstream: socketserver.BaseServer | None = None
         self.gateway: QuietHTTPServer | None = None
         self.threads: list[threading.Thread] = []
 
@@ -194,13 +196,22 @@ class GatewayIntegrationTest(unittest.TestCase):
         self.start_server(self.upstream)
         return self.upstream.server_port
 
-    def start_gateway(self, upstream_port: int, auth: object | None = None) -> int:
+    def start_gateway(
+        self,
+        upstream_port: int,
+        auth: object | None = None,
+        *,
+        connect_timeout: float = 5,
+        read_timeout: float | None = None,
+    ) -> int:
         config = GatewayConfig(
             cookie_name="NATBridgeAccess",
             login_path="/auth/login",
             static_prefix="/auth/static/",
             server_version="NATBridgeAuthGateway/test",
-            upstream_timeout=5,
+            # Use the legacy constructor field here to keep that API covered.
+            upstream_timeout=connect_timeout,
+            upstream_read_timeout=read_timeout,
             listen_address="127.0.0.1",
             listen_port=0,
             upstream_host="127.0.0.1",
@@ -213,7 +224,7 @@ class GatewayIntegrationTest(unittest.TestCase):
         self.start_server(self.gateway)
         return self.gateway.server_port
 
-    def start_server(self, server: ThreadingHTTPServer) -> None:
+    def start_server(self, server: socketserver.BaseServer) -> None:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.threads.append(thread)
@@ -350,6 +361,101 @@ class GatewayIntegrationTest(unittest.TestCase):
         release.set()
         self.assertEqual(response.read(), rest)
         connection.close()
+
+    def test_sse_idle_gap_does_not_use_connect_timeout(self) -> None:
+        first = b"data: first\n\n"
+        second = b"data: after-idle-gap\n\n"
+        first_sent = threading.Event()
+        release = threading.Event()
+
+        class IdleSSEHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(first)
+                self.wfile.flush()
+                first_sent.set()
+                release.wait(3)
+                self.wfile.write(second)
+                self.wfile.flush()
+
+        upstream_port = self.start_upstream(IdleSSEHandler)
+        # The old implementation would apply this 0.2 second timeout to the
+        # body read. The response read timeout is disabled by default.
+        gateway_port = self.start_gateway(upstream_port, connect_timeout=0.2, read_timeout=0)
+        connection, response = self.gateway_request(gateway_port, "/events")
+        try:
+            self.assertTrue(first_sent.wait(1), "upstream did not reach its first event")
+            self.assertEqual(response.read1(len(first)), first)
+            time.sleep(0.5)
+            self.assertFalse(release.is_set())
+            release.set()
+            self.assertEqual(response.read(), second)
+        finally:
+            connection.close()
+
+    def test_client_disconnect_closes_silent_upstream_stream(self) -> None:
+        upstream_closed = threading.Event()
+
+        class SilentHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    try:
+                        readable, _, _ = select.select([self.connection], [], [], 0.1)
+                        if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                            upstream_closed.set()
+                            return
+                    except OSError:
+                        upstream_closed.set()
+                        return
+
+        upstream_port = self.start_upstream(SilentHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        client = socket.create_connection(("127.0.0.1", gateway_port), timeout=3)
+        client.sendall(b"GET /events HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        try:
+            self.read_until_socket(client, b"\r\n\r\n")
+        finally:
+            client.close()
+        self.assertTrue(upstream_closed.wait(2), "silent upstream connection was not released")
+
+    def test_upstream_connection_failure_still_times_out(self) -> None:
+        class HangingUpstream(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.recv(4096)
+                time.sleep(1)
+
+        self.upstream = socketserver.ThreadingTCPServer(
+            ("127.0.0.1", 0), HangingUpstream
+        )
+        self.upstream.daemon_threads = True
+        self.start_server(self.upstream)
+        upstream_port = self.upstream.server_address[1]
+        gateway_port = self.start_gateway(upstream_port, connect_timeout=0.2)
+        started = time.monotonic()
+        connection, response = self.gateway_request(gateway_port)
+        try:
+            self.assertEqual(response.status, HTTPStatus.GATEWAY_TIMEOUT)
+            response.read()
+        finally:
+            connection.close()
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_dynamic_connection_tokens_are_not_forwarded(self) -> None:
         class HeaderHandler(BaseHTTPRequestHandler):
