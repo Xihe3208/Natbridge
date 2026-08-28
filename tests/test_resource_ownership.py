@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,7 +12,7 @@ from natbridge.nft import apply_nft, generate_nft, remove_managed_table
 from natbridge.ownership import OwnershipError
 from natbridge.parser import parse_text
 from natbridge.routing import RouteEntry, _table_routes, build_plan
-from natbridge.system import InterfaceAddress
+from natbridge.system import CommandError, InterfaceAddress
 
 
 OWNER = "0123456789abcdef0123456789abcdef"
@@ -32,6 +33,147 @@ class NftOwnershipTests(unittest.TestCase):
         self.assertIn(f'comment "natbridge-owner:{OWNER}:{document.digest}"', generated)
         self.assertIn("ct mark set 0x12345678 ct label set 0", generated)
         self.assertIn("ct label 0 ct mark", generated)
+        self.assertIn("destroy table ip natbridge", generated)
+
+    def test_existing_table_is_replaced_with_one_nft_batch(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "candidate.nft"
+            path.write_text(
+                generate_nft(document, {ADDRESS.interface: 1}, {ADDRESS.address: ADDRESS}, OWNER)
+            )
+            current = [
+                {
+                    "table": {
+                        "family": "ip",
+                        "name": "natbridge",
+                        "comment": f"natbridge-owner:{OWNER}:{'0' * 64}",
+                    }
+                }
+            ]
+            calls: list[list[str]] = []
+
+            def fake_run(argv, **kwargs):
+                calls.append(argv)
+                if argv == ["/usr/sbin/nft", "-j", "list", "table", "ip", "natbridge"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"nftables": current}), stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with (
+                patch("natbridge.nft.load_owner_id", return_value=OWNER),
+                patch("natbridge.nft.run", side_effect=fake_run),
+            ):
+                apply_nft(path)
+
+            self.assertEqual(
+                calls,
+                [
+                    ["/usr/sbin/nft", "-j", "list", "table", "ip", "natbridge"],
+                    ["/usr/sbin/nft", "-j", "list", "table", "ip", "natbridge"],
+                    ["/usr/sbin/nft", "-f", str(path)],
+                ],
+            )
+
+    def test_nft_check_and_apply_use_the_same_candidate_transaction(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "candidate.nft"
+            path.write_text(
+                generate_nft(document, {ADDRESS.interface: 1}, {ADDRESS.address: ADDRESS}, OWNER)
+            )
+            checked: list[str] = []
+            applied: list[str] = []
+
+            def fake_run(argv, **kwargs):
+                if argv == ["/usr/sbin/nft", "-c", "-f", str(path)]:
+                    checked.append(path.read_text())
+                elif argv == ["/usr/sbin/nft", "-f", str(path)]:
+                    self.assertTrue(path.exists())
+                    applied.append(path.read_text())
+                elif argv == ["/usr/sbin/nft", "-j", "list", "table", "ip", "natbridge"]:
+                    return subprocess.CompletedProcess(
+                        argv, 1, stdout="", stderr="Error: No such file or directory"
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with (
+                patch("natbridge.nft.load_owner_id", return_value=OWNER),
+                patch("natbridge.nft.run", side_effect=fake_run),
+            ):
+                from natbridge.nft import check_nft
+
+                check_nft(path)
+                apply_nft(path)
+
+            self.assertEqual(checked, applied)
+
+    def test_failed_candidate_batch_does_not_delete_existing_table(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "candidate.nft"
+            path.write_text(
+                generate_nft(document, {ADDRESS.interface: 1}, {ADDRESS.address: ADDRESS}, OWNER)
+            )
+            current = [
+                {
+                    "table": {
+                        "family": "ip",
+                        "name": "natbridge",
+                        "comment": f"natbridge-owner:{OWNER}:{'0' * 64}",
+                    }
+                }
+            ]
+            calls: list[list[str]] = []
+
+            def fail_apply(argv, **kwargs):
+                calls.append(argv)
+                if argv == ["/usr/sbin/nft", "-j", "list", "table", "ip", "natbridge"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"nftables": current}), stderr="")
+                if argv == ["/usr/sbin/nft", "-f", str(path)]:
+                    self.assertTrue(path.exists())
+                    raise RuntimeError("simulated candidate apply failure")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with (
+                patch("natbridge.nft.load_owner_id", return_value=OWNER),
+                patch("natbridge.nft.run", side_effect=fail_apply),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated candidate apply failure"):
+                    apply_nft(path)
+
+            self.assertNotIn(
+                ["/usr/sbin/nft", "delete", "table", "ip", "natbridge"],
+                calls,
+            )
+            self.assertTrue(path.exists(), "candidate remains available until its caller cleans it")
+
+    def test_table_inspection_failure_fails_closed_before_candidate_apply(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "candidate.nft"
+            path.write_text(
+                generate_nft(document, {ADDRESS.interface: 1}, {ADDRESS.address: ADDRESS}, OWNER)
+            )
+            with (
+                patch("natbridge.nft.load_owner_id", return_value=OWNER),
+                patch(
+                    "natbridge.nft.run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, stdout="", stderr="Operation not permitted"
+                    ),
+                ) as run,
+            ):
+                with self.assertRaises(CommandError):
+                    apply_nft(path)
+            self.assertEqual(run.call_count, 1)
 
     def test_apply_refuses_same_name_foreign_table_before_running_nft(self) -> None:
         document = parse_text(

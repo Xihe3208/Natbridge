@@ -94,6 +94,7 @@ def generate_nft(
         "#!/usr/sbin/nft -f",
         "",
         "# Generated from /etc/natbridge/rules.conf. Do not edit.",
+        f"destroy table ip {NFT_TABLE}",
         f"table ip {NFT_TABLE} {{",
         f"    comment {_quoted(_table_comment(owner_id, document.digest))}",
         "    chain restore_mark {",
@@ -155,9 +156,6 @@ def apply_nft(path: Path) -> None:
     objects = _actual_objects()
     if objects is not None and _actual_table(objects) is not None:
         _assert_table_available(owner_id)
-        result = run(["/usr/sbin/nft", "delete", "table", "ip", NFT_TABLE], check=False)
-        if result.returncode and "No such file" not in result.stderr:
-            raise CommandError(result.stderr.strip())
     run(["/usr/sbin/nft", "-f", str(path)])
 
 
@@ -193,11 +191,22 @@ def actual_digest(owner_id: str | None = None) -> str | None:
 def _actual_objects() -> list[dict[str, Any]] | None:
     result = run(["/usr/sbin/nft", "-j", "list", "table", "ip", NFT_TABLE], check=False)
     if result.returncode:
-        return None
+        detail = f"{result.stderr}\n{result.stdout}".lower()
+        if "no such file" in detail:
+            return None
+        raise CommandError(
+            result.stderr.strip() or result.stdout.strip() or "cannot inspect NATBridge nftables table"
+        )
     try:
-        return json.loads(result.stdout).get("nftables", [])
-    except json.JSONDecodeError:
-        return None
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise CommandError("cannot parse NATBridge nftables table inspection") from error
+    if not isinstance(payload, dict):
+        raise CommandError("invalid NATBridge nftables table inspection")
+    objects = payload.get("nftables", [])
+    if not isinstance(objects, list):
+        raise CommandError("invalid NATBridge nftables table inspection")
+    return objects
 
 
 def _match_value(expressions: list[dict[str, Any]], protocol: str, field: str) -> Any:

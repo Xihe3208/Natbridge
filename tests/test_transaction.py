@@ -129,8 +129,10 @@ class TransactionTests(unittest.TestCase):
             stack.enter_context(patch("natbridge.transaction.prepare", return_value=prepared))
             stack.enter_context(patch("natbridge.transaction._restart_auth"))
             stack.enter_context(patch("natbridge.transaction.apply_plan"))
+            apply_calls: list[Path] = []
 
             def apply(path: Path) -> None:
+                apply_calls.append(path)
                 if path == staged:
                     raise RuntimeError("simulated nft failure")
 
@@ -144,6 +146,7 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(paths["ACTIVE_CONFIG_PATH"].read_text(), OLD)
             self.assertEqual(len(list(paths["BACKUP_DIR"].glob("rules.conf.*"))), 0)
             self.assertEqual(len(list(paths["REJECTED_DIR"].glob("*.rejected"))), 1)
+            self.assertEqual(apply_calls, [staged, paths["LAST_GOOD_NFT_PATH"]])
 
     def test_first_apply_failure_cleans_partial_runtime_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
