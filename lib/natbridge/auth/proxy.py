@@ -129,7 +129,7 @@ def open_upstream(
     """Send a request and return its still-open upstream response."""
 
     websocket_handshake = is_websocket_upgrade(headers)
-    excluded = hop_by_hop_headers(headers, include_host=True)
+    excluded = hop_by_hop_headers(headers)
     if websocket_handshake:
         # A WebSocket handshake is the one intentional exception: these two
         # fields must reach the upstream before the connection becomes a raw
@@ -140,13 +140,26 @@ def open_upstream(
         for key, value in headers.items()
         if key.lower() not in excluded
     }
+    original_host = next(
+        (value for key, value in headers.items() if key.lower() == "host"),
+        None,
+    )
+    for key in [key for key in upstream_headers if key.lower() == "host"]:
+        del upstream_headers[key]
+    if original_host is not None:
+        upstream_headers["Host"] = original_host
     for key in [key for key in upstream_headers if key.lower() == "cookie"]:
         cookie = without_cookie(upstream_headers[key], config.cookie_name)
         if cookie is None:
             del upstream_headers[key]
         else:
             upstream_headers[key] = cookie
-    upstream_headers["Host"] = f"{config.upstream_host}:{config.upstream_port}"
+
+    for name in ("X-Forwarded-Host", "X-Forwarded-For", "X-Forwarded-Proto"):
+        for key in [key for key in upstream_headers if key.lower() == name.lower()]:
+            del upstream_headers[key]
+    if original_host is not None:
+        upstream_headers["X-Forwarded-Host"] = original_host
     upstream_headers["X-Forwarded-For"] = client_ip
     upstream_headers["X-Forwarded-Proto"] = "http"
 

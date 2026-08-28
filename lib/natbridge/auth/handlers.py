@@ -33,6 +33,24 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
         def log_message(self, format_string: str, *args: object) -> None:
             print(f"{self.client_address[0]} - {format_string % args}", flush=True)
 
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            try:
+                self._request_framing()
+            except ValueError as error:
+                # A framing error must not be allowed to reach authentication,
+                # any endpoint handler, or the upstream connection.  The
+                # request body is intentionally left unread because the
+                # connection is terminated after this error response.
+                self.close_connection = True
+                try:
+                    self.send_error(HTTPStatus.BAD_REQUEST, str(error))
+                except OSError:
+                    pass
+                return False
+            return True
+
         def __getattr__(self, name: str):
             """Route otherwise-unknown HTTP methods through the gateway.
 
@@ -94,15 +112,33 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
 
         def _login(self) -> None:
             client_ip = self.client_address[0]
-            try:
-                content_length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
-                return
-            if content_length < 0 or content_length > config.max_login_body_size:
+            content_length, chunked = self._request_framing()
+            if content_length is not None and content_length > config.max_login_body_size:
+                self.close_connection = True
                 self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 return
-            form = self.rfile.read(content_length).decode("utf-8", "replace")
+            try:
+                if chunked:
+                    chunks: list[bytes] = []
+                    body_size = 0
+                    for chunk in self._iter_chunked_body():
+                        body_size += len(chunk)
+                        if body_size > config.max_login_body_size:
+                            self.close_connection = True
+                            self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                            return
+                        chunks.append(chunk)
+                    body = b"".join(chunks)
+                else:
+                    body = self.rfile.read(content_length or 0)
+            except ValueError as error:
+                self.close_connection = True
+                self.send_error(HTTPStatus.BAD_REQUEST, str(error))
+                return
+            except ConnectionResetError:
+                self.close_connection = True
+                return
+            form = body.decode("utf-8", "replace")
             password = parse_qs(form, keep_blank_values=True).get("password", [""])[0]
             result = auth.authenticate_password(client_ip, password)
             if result is LoginAttemptResult.RATE_LIMITED:
@@ -175,27 +211,43 @@ def create_handler(config: GatewayConfig, auth: Authenticator, templates: LoginT
                     upstream.close()
 
         def _request_body(self):
-            content_length = self._content_length()
-            transfer_encoding = ",".join(self.headers.get_all("Transfer-Encoding") or []).lower()
-            if content_length is not None and transfer_encoding:
-                raise ValueError("ambiguous request framing")
-            if "chunked" in {part.strip() for part in transfer_encoding.split(",") if part.strip()}:
+            content_length, chunked = self._request_framing()
+            if chunked:
                 return self._iter_chunked_body()
             if content_length:
                 return self._iter_fixed_body(content_length)
             return None
 
-        def _content_length(self) -> int | None:
-            value = self.headers.get("Content-Length")
-            if value is None:
-                return None
-            try:
-                length = int(value)
-            except ValueError as error:
-                raise ValueError("invalid Content-Length") from error
-            if length < 0:
-                raise ValueError("negative Content-Length")
-            return length
+        def _request_framing(self) -> tuple[int | None, bool]:
+            content_length_values = self.headers.get_all("Content-Length") or []
+            if len(content_length_values) > 1:
+                raise ValueError("multiple Content-Length headers are not allowed")
+
+            content_length: int | None = None
+            if content_length_values:
+                value = content_length_values[0].strip()
+                if not value or any(character < "0" or character > "9" for character in value):
+                    raise ValueError("invalid Content-Length")
+                try:
+                    content_length = int(value)
+                except ValueError as error:
+                    raise ValueError("invalid Content-Length") from error
+
+            transfer_encoding_values = self.headers.get_all("Transfer-Encoding") or []
+            if len(transfer_encoding_values) > 1:
+                raise ValueError("multiple Transfer-Encoding headers are not allowed")
+            chunked = False
+            if transfer_encoding_values:
+                # Only one field with exactly one, supported coding is safe to
+                # decode.  In particular, do not accept a list that happens
+                # to contain chunked in one position.
+                chunked = transfer_encoding_values[0].strip().lower() == "chunked"
+                if not chunked:
+                    raise ValueError("unsupported Transfer-Encoding")
+
+            if content_length is not None and transfer_encoding_values:
+                raise ValueError("ambiguous request framing")
+            return content_length, chunked
 
         def _iter_fixed_body(self, length: int):
             remaining = length

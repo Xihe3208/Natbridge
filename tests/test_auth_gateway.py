@@ -48,6 +48,21 @@ class LoginTemplatesStub:
         return error.encode("utf-8")
 
 
+def raw_response(port: int, request: bytes) -> bytes:
+    client = socket.create_connection(("127.0.0.1", port), timeout=3)
+    client.settimeout(3)
+    try:
+        client.sendall(request)
+        data = bytearray()
+        while True:
+            chunk = client.recv(4096)
+            if not chunk:
+                return bytes(data)
+            data.extend(chunk)
+    finally:
+        client.close()
+
+
 class AuthenticatorTests(unittest.TestCase):
     @staticmethod
     def make_config(secret_path: Path, *, max_attempts: int = 5) -> AuthConfig:
@@ -176,6 +191,19 @@ class LoginIntegrationTest(unittest.TestCase):
         self.assertEqual(statuses[:5], [HTTPStatus.UNAUTHORIZED] * 5)
         self.assertEqual(statuses[5], HTTPStatus.TOO_MANY_REQUESTS)
 
+    def test_invalid_framing_is_rejected_before_login_processing(self) -> None:
+        port = self.start_server()
+        response = raw_response(
+            port,
+            b"POST /auth/login HTTP/1.1\r\n"
+            b"Host: gateway\r\n"
+            b"Content-Length: 1\r\n"
+            b"Content-Length: 1\r\n\r\n"
+            b"x",
+        )
+        self.assertTrue(response.startswith(b"HTTP/1.1 400"), response)
+        self.assertIn(b"Connection: close\r\n", response)
+
 
 class GatewayIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -239,6 +267,70 @@ class GatewayIntegrationTest(unittest.TestCase):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         connection.request("GET", path, headers=headers or {})
         return connection, connection.getresponse()
+
+    def test_invalid_request_framing_is_rejected_before_upstream_for_all_methods(self) -> None:
+        upstream_touched = threading.Event()
+
+        class UpstreamProbe(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                upstream_touched.set()
+                self.request.settimeout(1)
+                try:
+                    self.request.recv(4096)
+                except OSError:
+                    pass
+
+        self.upstream = socketserver.ThreadingTCPServer(("127.0.0.1", 0), UpstreamProbe)
+        self.upstream.daemon_threads = True
+        self.start_server(self.upstream)
+        gateway_port = self.start_gateway(self.upstream.server_address[1])
+        requests = (
+            (
+                "GET",
+                "/private",
+                b"Content-Length: 4\r\nContent-Length: 4\r\n\r\nbody",
+            ),
+            (
+                "POST",
+                "/submit",
+                b"Content-Length: 4\r\nContent-Length: 5\r\n\r\nbody",
+            ),
+            (
+                "OPTIONS",
+                "/private",
+                b"Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\nx",
+            ),
+            (
+                "PROPFIND",
+                "/dav/item",
+                b"Transfer-Encoding: gzip, chunked\r\n\r\n",
+            ),
+            (
+                "MKCOL",
+                "/dav/new",
+                b"Transfer-Encoding: chunked, gzip\r\n\r\n",
+            ),
+            (
+                "COPY",
+                "/dav/source",
+                b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            ),
+            (
+                "MOVE",
+                "/dav/source",
+                b"Transfer-Encoding: chunked, chunked\r\n\r\n",
+            ),
+        )
+        for method, path, headers_and_body in requests:
+            with self.subTest(method=method):
+                response = raw_response(
+                    gateway_port,
+                    f"{method} {path} HTTP/1.1\r\nHost: gateway\r\n".encode()
+                    + headers_and_body,
+                )
+                self.assertTrue(response.startswith(b"HTTP/1.1 400"), response)
+                self.assertIn(b"Connection: close\r\n", response)
+                self.assertFalse(upstream_touched.wait(0.2), "upstream received a rejected request")
 
     def test_range_response_is_relayed_with_correct_framing(self) -> None:
         payload = bytes(range(256)) * 32
@@ -514,6 +606,59 @@ class GatewayIntegrationTest(unittest.TestCase):
         self.assertEqual(response.status, HTTPStatus.OK)
         self.assertEqual(response.read(), b"accepted")
         connection.close()
+
+    def test_forwarding_preserves_original_host_and_sets_forwarded_headers(self) -> None:
+        received: list[dict[str, str | None]] = []
+
+        class HeaderHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                received.append(
+                    {
+                        "host": self.headers.get("Host"),
+                        "forwarded_host": self.headers.get("X-Forwarded-Host"),
+                        "forwarded_for": self.headers.get("X-Forwarded-For"),
+                        "forwarded_proto": self.headers.get("X-Forwarded-Proto"),
+                    }
+                )
+                body = b"accepted"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream_port = self.start_upstream(HeaderHandler)
+        gateway_port = self.start_gateway(upstream_port)
+        connection = http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=3)
+        connection.request(
+            "GET",
+            "/headers",
+            headers={
+                "Host": "web.example:8443",
+                "X-Forwarded-Host": "spoofed.example",
+                "X-Forwarded-For": "spoofed-client",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        response = connection.getresponse()
+        self.assertEqual(response.status, HTTPStatus.OK)
+        self.assertEqual(response.read(), b"accepted")
+        connection.close()
+        self.assertEqual(
+            received,
+            [
+                {
+                    "host": "web.example:8443",
+                    "forwarded_host": "web.example:8443",
+                    "forwarded_for": "127.0.0.1",
+                    "forwarded_proto": "http",
+                }
+            ],
+        )
 
     def test_known_and_extended_methods_are_forwarded_unchanged(self) -> None:
         received: list[dict[str, object]] = []
