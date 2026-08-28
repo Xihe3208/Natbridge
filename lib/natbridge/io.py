@@ -14,6 +14,7 @@ from .paths import LOCK_PATH
 def locked(*, exclusive: bool, timeout: float = 15.0):
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+    os.fchmod(descriptor, 0o600)
     operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     deadline = time.monotonic() + timeout
     try:

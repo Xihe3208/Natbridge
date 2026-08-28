@@ -613,6 +613,7 @@ class AtomicWriteTests(unittest.TestCase):
             lock_path = Path(temporary) / "nat.lock"
             with patch("natbridge.io.LOCK_PATH", lock_path):
                 with locked(exclusive=True):
+                    self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
                     with self.assertRaises(TimeoutError):
                         with locked(exclusive=True, timeout=0.01):
                             pass
