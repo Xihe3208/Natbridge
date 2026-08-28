@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -76,6 +77,17 @@ class DebianPermissionModelTests(unittest.TestCase):
     def test_postinst_initializes_empty_conntrack_label_map(self) -> None:
         postinst = (ROOT / "debian" / "postinst").read_text(encoding="utf-8")
         self.assertIn('install -m 0644 /dev/null "$label_map"', postinst)
+
+    def test_postinst_reallocates_persisted_bit_when_another_label_owns_it(self) -> None:
+        postinst = (ROOT / "debian" / "postinst").read_text(encoding="utf-8")
+        self.assertRegex(
+            postinst,
+            re.compile(
+                r"elif \[ -n \"\$label_bit\" \] && awk -v bit=\"\$label_bit\""
+                r"\s*'\$1 == bit \{ found=1 \} END \{ exit found \}'"
+            ),
+        )
+        self.assertNotIn('&& ! awk -v bit="$label_bit"', postinst)
 
     def test_postrm_removes_package_created_service_account(self) -> None:
         postrm = (ROOT / "debian" / "postrm").read_text(encoding="utf-8")

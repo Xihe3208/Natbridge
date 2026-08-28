@@ -91,7 +91,7 @@ case "$1" in
                 if [ -n "$label_bit" ] && awk -v bit="$label_bit" -v name="$label_name" \
                     '$1 == bit && $2 == name { found=1 } END { exit !found }' "$label_map" 2>/dev/null; then
                     :
-                elif [ -n "$label_bit" ] && ! awk -v bit="$label_bit" '$1 == bit { found=1 } END { exit found }' "$label_map" 2>/dev/null; then
+                elif [ -n "$label_bit" ] && awk -v bit="$label_bit" '$1 == bit { found=1 } END { exit found }' "$label_map" 2>/dev/null; then
                     printf '%s %s\n' "$label_bit" "$label_name" >> "$label_map"
                 else
                     label_bit=
