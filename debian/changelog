@@ -1,3 +1,11 @@
+natbridge (0.1.5) unstable; urgency=medium
+
+  * Integrate resource ownership, safe policy routing and forwarding lifecycle fixes.
+  * Harden package removal ordering and global transaction locking.
+  * Harden the authenticated gateway and separate connect/read timeouts.
+
+ -- NATBridge Maintainers <natbridge-maintainers@example.invalid>  Fri, 28 Aug 2026 12:30:00 +0800
+
 natbridge (0.1.4) unstable; urgency=medium
 
   * Defer nat uninstall cleanup to dpkg maintainer scripts so an early
