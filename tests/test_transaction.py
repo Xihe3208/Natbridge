@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from natbridge.parser import parse_text
-from natbridge.transaction import ApplyError, Prepared, _backup_successful, commit
+from natbridge.routing import RouteEntry
+from natbridge.transaction import ApplyError, Prepared, _backup_successful, commit, reconcile_last_good
 from natbridge.validate import ValidationReport
 
 
@@ -28,6 +29,7 @@ class TransactionTests(unittest.TestCase):
             "LAST_GOOD_NFT_PATH": root / "state" / "last-good.nft",
             "GENERATED_NFT_PATH": root / "etc" / "generated.nft",
             "APPLIED_STATE_PATH": root / "state" / "applied.json",
+            "IPV4_FORWARDING_STATE_PATH": root / "state" / "ip-forwarding.json",
             "TRANSACTION_PATH": root / "state" / "transaction.json",
             "BACKUP_DIR": root / "state" / "backups",
             "REJECTED_DIR": root / "state" / "rejected",
@@ -211,6 +213,151 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(sync.call_args_list[0].kwargs, {"required": False})
             self.assertEqual(sync.call_args_list[1].args, ())
             self.assertEqual(sync.call_args_list[1].kwargs, {"required": True})
+
+    def _reconcile_failure(self, failure: str) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            paths = self._paths(root)
+            old_document = parse_text(OLD_DIRECT)
+            old_plan = [RouteEntry("wan0", 0x11111111, 20100, 12000, "192.0.2.1")]
+            old_owned_routes = [
+                {
+                    "dst": "default",
+                    "dev": "wan0",
+                    "gateway": "192.0.2.1",
+                    "table": "20100",
+                    "protocol": "201",
+                }
+            ]
+            for name in ("CONFIG_PATH", "ACTIVE_CONFIG_PATH", "LAST_GOOD_PATH"):
+                paths[name].parent.mkdir(parents=True, exist_ok=True)
+            paths["CONFIG_PATH"].write_text("pending desired rules\n")
+            paths["ACTIVE_CONFIG_PATH"].write_text("partially applied rules\n")
+            paths["LAST_GOOD_PATH"].write_text(OLD_DIRECT)
+            paths["LAST_GOOD_NFT_PATH"].write_text("old nft\n")
+            paths["GENERATED_NFT_PATH"].parent.mkdir(parents=True, exist_ok=True)
+            paths["GENERATED_NFT_PATH"].write_text("old generated nft\n")
+            old_state = {
+                "digest": "stale-runtime",
+                "routing": [
+                    {
+                        "interface": old_plan[0].interface,
+                        "mark": old_plan[0].mark,
+                        "table": old_plan[0].table,
+                        "priority": old_plan[0].priority,
+                        "gateway": old_plan[0].gateway,
+                        "onlink": old_plan[0].onlink,
+                    }
+                ],
+                "owned_routes": old_owned_routes,
+            }
+            old_state_text = json.dumps(old_state, indent=2) + "\n"
+            paths["APPLIED_STATE_PATH"].write_text(old_state_text)
+            paths["IPV4_FORWARDING_STATE_PATH"].write_text('{"active": true}\n')
+            self._patch_paths(stack, paths)
+
+            staged = root / "run" / "candidate.nft"
+            new_plan = [RouteEntry("wan0", 0x22222222, 20100, 12000, "192.0.2.1")]
+            prepared = Prepared(old_document, ValidationReport(), new_plan, "new nft\n", staged)
+            prepare_calls = 0
+
+            def prepare_candidate(*_args: object, **_kwargs: object) -> Prepared:
+                nonlocal prepare_calls
+                prepare_calls += 1
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_text(prepared.nft_text)
+                return prepared
+
+            sync_calls: list[object] = []
+
+            def sync_forwarding(document: object) -> None:
+                if failure == "forwarding" and not sync_calls:
+                    sync_calls.append(document)
+                    raise RuntimeError("forwarding apply failed")
+                sync_calls.append(document)
+
+            restart_calls = 0
+
+            def restart_auth() -> None:
+                nonlocal restart_calls
+                restart_calls += 1
+                if failure == "auth" and restart_calls == 1:
+                    raise RuntimeError("auth restart failed")
+
+            routing_calls = 0
+
+            def apply_routing(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
+                nonlocal routing_calls
+                routing_calls += 1
+                if failure == "routing" and routing_calls == 1:
+                    raise RuntimeError("policy routing apply failed")
+                return old_owned_routes
+
+            nft_calls: list[Path] = []
+
+            def apply_nft_candidate(path: Path) -> None:
+                nft_calls.append(path)
+                if failure == "nft" and path == staged:
+                    raise RuntimeError("nft apply failed")
+
+            verify_calls = 0
+
+            def verify(document: object, plan: object) -> list[str]:
+                nonlocal verify_calls
+                del document, plan
+                verify_calls += 1
+                if failure in {"verify", "auth_verify"} and verify_calls == 1:
+                    return [
+                        "authentication listener unavailable"
+                        if failure == "auth_verify"
+                        else "simulated final runtime verification failure"
+                    ]
+                return []
+
+            stack.enter_context(patch("natbridge.transaction.prepare", side_effect=prepare_candidate))
+            stack.enter_context(patch("natbridge.transaction._sync_forwarding", side_effect=sync_forwarding))
+            stack.enter_context(patch("natbridge.transaction._restart_auth", side_effect=restart_auth))
+            stack.enter_context(patch("natbridge.transaction.apply_plan", side_effect=apply_routing))
+            stack.enter_context(patch("natbridge.transaction.apply_nft", side_effect=apply_nft_candidate))
+            stack.enter_context(patch("natbridge.transaction.verify_runtime", side_effect=verify))
+
+            with self.assertRaisesRegex(ApplyError, "last-good runtime restored"):
+                reconcile_last_good()
+
+            self.assertEqual(prepare_calls, 0 if failure == "forwarding" else 1)
+            self.assertFalse(staged.exists(), f"candidate must be cleaned after {failure} failure")
+            self.assertEqual(paths["CONFIG_PATH"].read_text(), OLD_DIRECT)
+            self.assertEqual(paths["ACTIVE_CONFIG_PATH"].read_text(), OLD_DIRECT)
+            self.assertEqual(paths["LAST_GOOD_PATH"].read_text(), OLD_DIRECT)
+            self.assertEqual(paths["LAST_GOOD_NFT_PATH"].read_text(), "old nft\n")
+            self.assertEqual(paths["GENERATED_NFT_PATH"].read_text(), "old generated nft\n")
+            self.assertEqual(paths["APPLIED_STATE_PATH"].read_text(), old_state_text)
+            self.assertEqual(
+                paths["IPV4_FORWARDING_STATE_PATH"].read_text(), '{"active": true}\n'
+            )
+            self.assertFalse(paths["TRANSACTION_PATH"].exists())
+            self.assertGreaterEqual(len(sync_calls), 1)
+            self.assertTrue(restart_calls >= 1)
+            if failure == "nft":
+                self.assertEqual(nft_calls, [staged, paths["LAST_GOOD_NFT_PATH"]])
+
+    def test_reconcile_forwarding_failure_restores_complete_runtime(self) -> None:
+        self._reconcile_failure("forwarding")
+
+    def test_reconcile_auth_restart_failure_restores_complete_runtime(self) -> None:
+        self._reconcile_failure("auth")
+
+    def test_reconcile_policy_routing_failure_restores_complete_runtime(self) -> None:
+        self._reconcile_failure("routing")
+
+    def test_reconcile_nft_failure_restores_complete_runtime(self) -> None:
+        self._reconcile_failure("nft")
+
+    def test_reconcile_final_verification_failure_restores_complete_runtime(self) -> None:
+        self._reconcile_failure("verify")
+
+    def test_reconcile_auth_verification_failure_restores_complete_runtime(self) -> None:
+        self._reconcile_failure("auth_verify")
 
     def test_successful_backup_history_rotates_to_five(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

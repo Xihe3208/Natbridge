@@ -18,6 +18,7 @@ from .paths import (
     BACKUP_DIR,
     CONFIG_PATH,
     GENERATED_NFT_PATH,
+    IPV4_FORWARDING_STATE_PATH,
     LAST_GOOD_NFT_PATH,
     LAST_GOOD_PATH,
     REJECTED_DIR,
@@ -50,6 +51,39 @@ class Prepared:
     nft_text: str
     nft_path: Path
     owner_id: str = DEFAULT_OWNER_ID
+
+
+@dataclass(frozen=True, slots=True)
+class _RuntimeSnapshot:
+    """Persisted runtime files to put back if an apply fails."""
+
+    applied_state: str | None
+    generated_nft: str | None
+    last_good_nft: str | None
+    forwarding_state: str | None
+
+
+def _snapshot_file(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _snapshot_runtime() -> _RuntimeSnapshot:
+    return _RuntimeSnapshot(
+        applied_state=_snapshot_file(APPLIED_STATE_PATH),
+        generated_nft=_snapshot_file(GENERATED_NFT_PATH),
+        last_good_nft=_snapshot_file(LAST_GOOD_NFT_PATH),
+        forwarding_state=_snapshot_file(IPV4_FORWARDING_STATE_PATH),
+    )
+
+
+def _restore_file(path: Path, content: str | None, *, mode: int) -> None:
+    if content is None:
+        path.unlink(missing_ok=True)
+    else:
+        atomic_write(path, content, mode=mode)
 
 
 def prepare(document: Document, previous_plan: list[RouteEntry] | None = None) -> Prepared:
@@ -260,6 +294,7 @@ def _restore_old(
     failed_plan: list[RouteEntry] | None = None,
     old_owned_routes: list[dict[str, object]] | None = None,
     failed_owned_routes: list[dict[str, object]] | None = None,
+    runtime_snapshot: _RuntimeSnapshot | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if old_document is None:
@@ -302,13 +337,29 @@ def _restore_old(
     except Exception as error:
         errors.append(f"restore authentication gateway: {error}")
     try:
+        rollback_cleanup_plan = list(old_plan)
+        rollback_cleanup_plan.extend(failed_plan or [])
+        if old_owned_routes is None:
+            rollback_owned_routes = None
+        else:
+            rollback_owned_routes = list(old_owned_routes)
+            rollback_owned_routes.extend(failed_owned_routes or [])
         apply_plan(
             old_plan,
-            legacy_plan=failed_plan,
-            owned_routes=failed_owned_routes,
+            legacy_plan=rollback_cleanup_plan,
+            owned_routes=rollback_owned_routes,
         )
     except Exception as error:
         errors.append(f"restore policy routing: {error}")
+    if runtime_snapshot is not None:
+        try:
+            _restore_file(
+                LAST_GOOD_NFT_PATH,
+                runtime_snapshot.last_good_nft,
+                mode=0o600,
+            )
+        except Exception as error:
+            errors.append(f"restore last-good nft: {error}")
     try:
         if LAST_GOOD_NFT_PATH.exists():
             apply_nft(LAST_GOOD_NFT_PATH)
@@ -320,6 +371,22 @@ def _restore_old(
         _sync_forwarding(old_document)
     except Exception as error:
         errors.append(f"restore IPv4 forwarding state: {error}")
+    if runtime_snapshot is not None:
+        persisted_files = (
+            (GENERATED_NFT_PATH, runtime_snapshot.generated_nft, 0o640, "generated nft"),
+            (APPLIED_STATE_PATH, runtime_snapshot.applied_state, 0o600, "applied state"),
+            (
+                IPV4_FORWARDING_STATE_PATH,
+                runtime_snapshot.forwarding_state,
+                0o600,
+                "IPv4 forwarding ownership state",
+            ),
+        )
+        for path, content, mode, label in persisted_files:
+            try:
+                _restore_file(path, content, mode=mode)
+            except Exception as error:
+                errors.append(f"restore {label}: {error}")
     if not errors:
         errors.extend(verify_runtime(old_document, old_plan))
     return errors
@@ -358,6 +425,7 @@ def commit(
         "previous": old_document.digest if old_document else None,
         "phase": "prepared",
     }
+    runtime_snapshot = _snapshot_runtime()
     atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
     try:
         if not config_already_written:
@@ -398,6 +466,7 @@ def commit(
             prepared.plan,
             old_owned_routes,
             created_routes if "created_routes" in locals() else [],
+            runtime_snapshot,
         )
         if not rollback_errors:
             TRANSACTION_PATH.unlink(missing_ok=True)
@@ -421,15 +490,34 @@ def reconcile_last_good() -> str:
     document = parse_file(LAST_GOOD_PATH)
     state = _state()
     saved_plan, saved_owned_routes = _routing_state()
-    # Always reconcile forwarding first. This also removes the static sysctl
-    # file left by releases predating ownership tracking when no direct rule
-    # is present, even if all other runtime state already matches.
-    _sync_forwarding(document)
-    if state.get("digest") == document.digest and not verify_runtime(document, saved_plan):
-        return document.digest
-    prepared = prepare(document, previous_plan=saved_plan)
+    runtime_snapshot = _snapshot_runtime()
+    prepared: Prepared | None = None
+    created_routes: list[dict[str, object]] = []
+    journal = {
+        "operation": "reconcile",
+        "candidate": document.digest,
+        "previous": state.get("digest", document.digest),
+        "phase": "prepared",
+    }
+    journal_written = False
     try:
+        # The journal must exist before forwarding reconciliation because the
+        # ownership file can be written before sysctl succeeds.
+        atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
+        journal_written = True
+
+        # Always reconcile forwarding first. This also removes the static
+        # sysctl file left by releases predating ownership tracking when no
+        # direct rule is present, even if all other runtime state already
+        # matches.
         _sync_forwarding(document)
+        if state.get("digest") == document.digest and not verify_runtime(document, saved_plan):
+            TRANSACTION_PATH.unlink(missing_ok=True)
+            return document.digest
+
+        prepared = prepare(document, previous_plan=saved_plan)
+        journal["phase"] = "applying"
+        atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
         atomic_write(ACTIVE_CONFIG_PATH, document.render(), mode=0o640)
         _restart_auth()
         created_routes = apply_plan(
@@ -451,5 +539,37 @@ def reconcile_last_good() -> str:
         )
         TRANSACTION_PATH.unlink(missing_ok=True)
         return document.digest
+    except Exception as error:
+        rollback_errors: list[str] = []
+        if journal_written:
+            journal["phase"] = "rolling-back"
+            try:
+                atomic_write(TRANSACTION_PATH, json.dumps(journal, indent=2) + "\n", mode=0o600)
+            except Exception as journal_error:
+                rollback_errors.append(f"record rollback state: {journal_error}")
+            rollback_errors.extend(
+                _restore_old(
+                    document,
+                    saved_plan,
+                    prepared.plan if prepared is not None else [],
+                    saved_owned_routes,
+                    created_routes,
+                    runtime_snapshot,
+                )
+            )
+            if not rollback_errors:
+                TRANSACTION_PATH.unlink(missing_ok=True)
+        if rollback_errors:
+            detail = (
+                f"reconcile failed: {error}\n"
+                "rollback errors:\n"
+                + "\n".join(rollback_errors)
+            )
+        elif journal_written:
+            detail = f"reconcile failed: {error}\nlast-good runtime restored"
+        else:
+            detail = f"reconcile failed before runtime changes: {error}"
+        raise ApplyError(detail) from error
     finally:
-        prepared.nft_path.unlink(missing_ok=True)
+        if prepared is not None:
+            prepared.nft_path.unlink(missing_ok=True)
