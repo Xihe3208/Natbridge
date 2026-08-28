@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -59,6 +60,10 @@ class AuthServiceSecurityTests(unittest.TestCase):
 
 
 class DebianPermissionModelTests(unittest.TestCase):
+    def test_maintainer_scripts_are_shell_syntax_valid(self) -> None:
+        for name in ("postinst", "prerm", "postrm"):
+            subprocess.run(["/bin/sh", "-n", str(ROOT / "debian" / name)], check=True)
+
     def test_postinst_scopes_auth_read_access_to_two_files(self) -> None:
         postinst = (ROOT / "debian" / "postinst").read_text(encoding="utf-8")
         self.assertIn("install -d -o root -g \"$auth_group\" -m 2710 /etc/natbridge", postinst)
