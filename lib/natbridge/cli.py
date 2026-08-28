@@ -36,7 +36,7 @@ from .transaction import (
     reject_raw_and_restore,
     verify_runtime,
 )
-from .routing import deserialize_plan
+from .routing import saved_routing_state
 from .validate import validate_document
 
 
@@ -427,8 +427,9 @@ def command_passwd(args: argparse.Namespace) -> int:
 
 def _applied_state() -> dict[str, object]:
     try:
-        return json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+        payload = json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
         return {}
 
 
@@ -511,9 +512,12 @@ def command_check(_: argparse.Namespace) -> int:
 
         runtime_errors: list[str] = []
         if applied_digest and last_good is not None:
-            routing = applied.get("routing", [])
-            plan = deserialize_plan(routing) if isinstance(routing, list) else []
-            runtime_errors = verify_runtime(last_good, plan)
+            try:
+                plan, _ = saved_routing_state(strict=True)
+            except Exception as error:
+                runtime_errors.append(str(error))
+            else:
+                runtime_errors = verify_runtime(last_good, plan)
         else:
             runtime_errors.append("no successfully applied NAT Manager runtime state")
         for error in runtime_errors:
@@ -539,9 +543,12 @@ def command_status(_: argparse.Namespace) -> int:
         )
         runtime_errors: list[str] = []
         if applied_digest and last_good is not None:
-            routing = applied.get("routing", [])
-            plan = deserialize_plan(routing) if isinstance(routing, list) else []
-            runtime_errors = verify_runtime(last_good, plan)
+            try:
+                plan, _ = saved_routing_state(strict=True)
+            except Exception as error:
+                runtime_errors.append(str(error))
+            else:
+                runtime_errors = verify_runtime(last_good, plan)
         runtime_ready = bool(applied_digest)
         runtime_ok = runtime_ready and deployment_consistent and not runtime_errors
         if pending:

@@ -41,6 +41,11 @@ def _number(value: object) -> int | None:
     return None
 
 
+def _rule_mask(rule: dict[str, object]) -> int:
+    mask = _number(rule.get("fwmask"))
+    return MARK_MASK if mask is None else mask
+
+
 def _policy_mark_constraints(
     owned_plan: list[RouteEntry] | None = None,
 ) -> list[tuple[int, int]]:
@@ -52,8 +57,7 @@ def _policy_mark_constraints(
         mark = _number(rule.get("fwmark"))
         if mark is None:
             continue
-        mask = _number(rule.get("fwmask"))
-        constraints.append((mark, MARK_MASK if mask is None else mask))
+        constraints.append((mark, _rule_mask(rule)))
     return constraints
 
 
@@ -142,9 +146,13 @@ def _prevalidate_reserved_slots(previous_plan: list[RouteEntry] | None = None) -
         index = priority - RULE_PRIORITY_BASE
         expected_table = str(ROUTE_TABLE_BASE + index)
         expected = previous_by_priority.get(priority)
-        expected_mark = hex(expected[0]) if expected else hex(MARK_BASE + index)
+        expected_mark = expected[0] if expected else MARK_BASE + index
         expected_table = str(expected[1]) if expected else expected_table
-        if str(rule.get("table")) != expected_table or rule.get("fwmark") != expected_mark:
+        if (
+            str(rule.get("table")) != expected_table
+            or _number(rule.get("fwmark")) != expected_mark
+            or _rule_mask(rule) != MARK_MASK
+        ):
             raise ValueError(f"policy rule priority {priority} is already used by another owner")
         protocol = rule.get("protocol")
         if protocol is not None and str(protocol) != str(ROUTING_PROTOCOL):
@@ -199,13 +207,26 @@ def cleanup_owned(
         _cleanup_legacy_routes(legacy_plan, routes)
 
 
-def saved_routing_state() -> tuple[list[RouteEntry], list[dict[str, object]] | None]:
-    """Read persisted routing ownership, tolerating pre-ownership state."""
+def saved_routing_state(
+    *, strict: bool = False,
+) -> tuple[list[RouteEntry], list[dict[str, object]] | None]:
+    """Read persisted routing ownership.
+
+    Cleanup keeps the historical tolerant behavior so it never guesses at
+    ownership.  Candidate checks use ``strict=True`` to reject a present but
+    damaged or foreign state file instead of silently allocating around it.
+    """
     try:
         payload = json.loads(APPLIED_STATE_PATH.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return [], None
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        if strict:
+            raise _invalid_routing_state(str(error)) from error
         return [], None
     if not isinstance(payload, dict):
+        if strict:
+            raise _invalid_routing_state("state is not a JSON object")
         return [], None
     # New state is bound to the same installation identity as nftables and
     # conntrack.  A pre-identity state remains available only for the narrow
@@ -213,15 +234,74 @@ def saved_routing_state() -> tuple[list[RouteEntry], list[dict[str, object]] | N
     if "owner_id" in payload:
         try:
             if payload["owner_id"] != load_owner_id():
+                if strict:
+                    raise _invalid_routing_state("state belongs to another installation")
                 return [], []
-        except OwnershipError:
+        except OwnershipError as error:
+            if strict:
+                raise _invalid_routing_state(str(error)) from error
             return [], []
+    elif strict:
+        raise _invalid_routing_state("owner identity is missing")
     routing = payload.get("routing", [])
-    plan = deserialize_plan(routing) if isinstance(routing, list) else []
+    if strict and not isinstance(routing, list):
+        raise _invalid_routing_state("routing plan is missing or not a list")
+    try:
+        plan = deserialize_plan(routing) if isinstance(routing, list) else []
+        if strict:
+            _validate_saved_plan(plan)
+    except (TypeError, ValueError, KeyError) as error:
+        if strict:
+            raise _invalid_routing_state(f"invalid routing plan: {error}") from error
+        raise
     owned_routes = payload.get("owned_routes")
+    if strict and owned_routes is not None and (
+        not isinstance(owned_routes, list)
+        or any(not isinstance(route, dict) for route in owned_routes)
+    ):
+        raise _invalid_routing_state("owned route snapshot is invalid")
     if not isinstance(owned_routes, list):
         return plan, None
     return plan, [route for route in owned_routes if isinstance(route, dict)]
+
+
+def _invalid_routing_state(detail: str) -> OwnershipError:
+    return OwnershipError(
+        f"invalid NATBridge routing ownership state in {APPLIED_STATE_PATH}: {detail}"
+    )
+
+
+def _validate_saved_plan(plan: list[RouteEntry]) -> None:
+    if len(plan) > MAX_INTERFACES:
+        raise ValueError(f"at most {MAX_INTERFACES} routing entries are supported")
+    interfaces: set[str] = set()
+    marks_seen: set[int] = set()
+    slots_seen: set[tuple[int, int]] = set()
+    for entry in plan:
+        if not isinstance(entry.interface, str) or not entry.interface:
+            raise ValueError("interface is invalid")
+        if entry.interface in interfaces:
+            raise ValueError(f"duplicate interface {entry.interface}")
+        interfaces.add(entry.interface)
+        if type(entry.mark) is not int or not 0 < entry.mark <= MARK_MASK:
+            raise ValueError(f"mark for {entry.interface} is invalid")
+        if entry.mark in marks_seen:
+            raise ValueError(f"duplicate mark for {entry.interface}")
+        marks_seen.add(entry.mark)
+        if type(entry.table) is not int or not ROUTE_TABLE_BASE <= entry.table < ROUTE_TABLE_BASE + MAX_INTERFACES:
+            raise ValueError(f"route table for {entry.interface} is invalid")
+        if type(entry.priority) is not int or not RULE_PRIORITY_BASE <= entry.priority < RULE_PRIORITY_BASE + MAX_INTERFACES:
+            raise ValueError(f"priority for {entry.interface} is invalid")
+        if entry.priority - RULE_PRIORITY_BASE != entry.table - ROUTE_TABLE_BASE:
+            raise ValueError(f"route table and priority for {entry.interface} do not match")
+        slot = (entry.table, entry.priority)
+        if slot in slots_seen:
+            raise ValueError(f"duplicate routing slot for {entry.interface}")
+        slots_seen.add(slot)
+        if entry.gateway is not None and not isinstance(entry.gateway, str):
+            raise ValueError(f"gateway for {entry.interface} is invalid")
+        if type(entry.onlink) is not bool:
+            raise ValueError(f"onlink value for {entry.interface} is invalid")
 
 
 def apply_plan(
@@ -460,7 +540,8 @@ def _is_owned_rule(rule: dict[str, object], plan: list[RouteEntry]) -> bool:
     return any(
         rule.get("priority") == entry.priority
         and str(rule.get("table")) == str(entry.table)
-        and str(rule.get("fwmark")) == hex(entry.mark)
+        and _number(rule.get("fwmark")) == entry.mark
+        and _rule_mask(rule) == MARK_MASK
         for entry in plan
     )
 
@@ -471,7 +552,8 @@ def _matches_legacy_rule(rule: dict[str, object], plan: list[RouteEntry]) -> boo
     return any(
         rule.get("priority") == entry.priority
         and str(rule.get("table")) == str(entry.table)
-        and rule.get("fwmark") == hex(entry.mark)
+        and _number(rule.get("fwmark")) == entry.mark
+        and _rule_mask(rule) == MARK_MASK
         for entry in plan
     )
 

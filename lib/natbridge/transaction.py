@@ -111,7 +111,8 @@ def prepare(document: Document, previous_plan: list[RouteEntry] | None = None) -
 
 def check_candidate(document: Document) -> tuple[ValidationReport, list[RouteEntry]]:
     """Perform all non-mutating candidate checks, including nft syntax validation."""
-    prepared = prepare(document)
+    previous_plan, _ = saved_routing_state(strict=True)
+    prepared = prepare(document, previous_plan=previous_plan)
     try:
         return prepared.validation, prepared.plan
     finally:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -11,9 +12,15 @@ from natbridge.cleanup import _clear_conntrack_state
 from natbridge.nft import apply_nft, generate_nft, remove_managed_table
 from natbridge.ownership import OwnershipError
 from natbridge.parser import parse_text
-from natbridge.routing import RouteEntry, _table_routes, build_plan, cleanup_owned
+from natbridge.routing import (
+    RouteEntry,
+    _table_routes,
+    build_plan,
+    cleanup_owned,
+    serialize_plan,
+)
 from natbridge.system import CommandError, InterfaceAddress
-from natbridge.transaction import _write_state
+from natbridge.transaction import _write_state, check_candidate
 
 
 OWNER = "0123456789abcdef0123456789abcdef"
@@ -411,6 +418,173 @@ class RoutingTableTests(unittest.TestCase):
         )
         with patch("natbridge.routing.run", return_value=result):
             self.assertEqual(_table_routes(20100), [])
+
+
+class CandidateRoutingCheckTests(unittest.TestCase):
+    MARK = 0x87654321
+    PLAN = [RouteEntry("wan0", MARK, 20100, 12000, None)]
+    DOCUMENT = parse_text(
+        "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+    )
+
+    def _run_check(
+        self,
+        rules: list[dict[str, object]],
+        *,
+        state: dict[str, object] | str | None = None,
+        randbits_values: list[int] | None = None,
+    ) -> tuple[object, list[RouteEntry]]:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state_path = root / "applied.json"
+            run_dir = root / "run"
+            if state is not None:
+                state_path.write_text(state if isinstance(state, str) else json.dumps(state))
+
+            def fake_run(argv, **kwargs):
+                if argv == ["/usr/sbin/ip", "-j", "rule", "show"]:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout=json.dumps(rules), stderr=""
+                    )
+                if argv[3:6] == ["route", "show", "default"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+            random_patch = (
+                patch("natbridge.routing.secrets.randbits", side_effect=randbits_values)
+                if randbits_values is not None
+                else patch("natbridge.routing.secrets.randbits", return_value=0x12345678)
+            )
+            with ExitStack() as stack:
+                stack.enter_context(patch("natbridge.routing.APPLIED_STATE_PATH", state_path))
+                stack.enter_context(patch("natbridge.routing.load_owner_id", return_value=OWNER))
+                stack.enter_context(patch("natbridge.routing.run", side_effect=fake_run))
+                stack.enter_context(patch("natbridge.transaction.load_owner_id", return_value=OWNER))
+                stack.enter_context(patch("natbridge.transaction.load_label_bit", return_value=0))
+                stack.enter_context(patch("natbridge.transaction.RUN_DIR", run_dir))
+                stack.enter_context(patch("natbridge.transaction.check_nft"))
+                stack.enter_context(
+                    patch(
+                        "natbridge.validate.ipv4_interfaces",
+                        return_value={ADDRESS.address: ADDRESS},
+                    )
+                )
+                stack.enter_context(random_patch)
+                return check_candidate(self.DOCUMENT)
+
+    def _state(self) -> dict[str, object]:
+        return {
+            "owner_id": OWNER,
+            "routing": serialize_plan(self.PLAN),
+            "owned_routes": [],
+        }
+
+    def test_nat_check_after_dynamic_mark_deployment_reuses_saved_plan(self) -> None:
+        own_rule = {
+            "priority": 12000,
+            "fwmark": hex(self.MARK),
+            "fwmask": "0xffffffff",
+            "table": "20100",
+            "protocol": "201",
+        }
+
+        report, plan = self._run_check([own_rule], state=self._state())
+
+        self.assertTrue(report.ok)
+        self.assertEqual(plan, self.PLAN)
+
+    def test_foreign_rule_using_reserved_priority_is_rejected(self) -> None:
+        foreign_rule = {
+            "priority": 12000,
+            "fwmark": hex(self.MARK),
+            "fwmask": "0xffffffff",
+            "table": "20100",
+            "protocol": "static",
+        }
+
+        with self.assertRaisesRegex(ValueError, "priority 12000 is already used"):
+            self._run_check([foreign_rule], state=self._state())
+
+    def test_foreign_rule_using_same_mark_cannot_be_reused(self) -> None:
+        foreign_rule = {
+            "priority": 22000,
+            "fwmark": hex(self.MARK),
+            "fwmask": "0xffffffff",
+            "table": "22000",
+            "protocol": "static",
+        }
+
+        with self.assertRaisesRegex(ValueError, "unable to allocate"):
+            self._run_check(
+                [foreign_rule],
+                state=self._state(),
+                randbits_values=[self.MARK] * 128,
+            )
+
+    def test_foreign_rule_with_covering_mask_cannot_be_reused(self) -> None:
+        foreign_rule = {
+            "priority": 22000,
+            "fwmark": "0x87650000",
+            "fwmask": "0xffff0000",
+            "table": "22000",
+            "protocol": "static",
+        }
+
+        with self.assertRaisesRegex(ValueError, "unable to allocate"):
+            self._run_check(
+                [foreign_rule],
+                state=self._state(),
+                randbits_values=[self.MARK] * 128,
+            )
+
+    def test_foreign_covering_mask_at_owned_slot_is_rejected(self) -> None:
+        foreign_rule = {
+            "priority": 12000,
+            "fwmark": hex(self.MARK),
+            "fwmask": "0xffff0000",
+            "table": "20100",
+            "protocol": "201",
+        }
+
+        with self.assertRaisesRegex(ValueError, "priority 12000 is already used"):
+            self._run_check([foreign_rule], state=self._state())
+
+    def test_invalid_ownership_state_fails_closed(self) -> None:
+        invalid_states = (
+            (
+                {
+                    "owner_id": "f" * 32,
+                    "routing": serialize_plan(self.PLAN),
+                    "owned_routes": [],
+                },
+                "belongs to another installation",
+            ),
+            (
+                {
+                    "routing": serialize_plan(self.PLAN),
+                    "owned_routes": [],
+                },
+                "owner identity is missing",
+            ),
+            ("not-json", "Expecting value"),
+        )
+
+        for state, detail in invalid_states:
+            with self.subTest(detail=detail):
+                with self.assertRaisesRegex(OwnershipError, detail):
+                    self._run_check([], state=state)
+
+    def test_missing_ownership_state_does_not_claim_dynamic_rule(self) -> None:
+        own_rule = {
+            "priority": 12000,
+            "fwmark": hex(self.MARK),
+            "fwmask": "0xffffffff",
+            "table": "20100",
+            "protocol": "201",
+        }
+
+        with self.assertRaisesRegex(ValueError, "priority 12000 is already used"):
+            self._run_check([own_rule])
 
 
 if __name__ == "__main__":
