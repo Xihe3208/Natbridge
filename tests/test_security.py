@@ -83,6 +83,10 @@ class DebianPermissionModelTests(unittest.TestCase):
         self.assertIn("deluser --system natbridge-auth", postrm)
         self.assertIn("delgroup --system natbridge-auth", postrm)
         self.assertIn("chown root:root /etc/natbridge", postrm)
+        self.assertIn(
+            "chown root:root /etc/natbridge/rules.conf /etc/natbridge/natbridge.conf",
+            postrm,
+        )
         self.assertIn("chown root:root /var/lib/natbridge", postrm)
 
 

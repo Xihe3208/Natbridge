@@ -57,6 +57,7 @@ case "$1" in
                 chown root:root /etc/natbridge
                 chmod 0700 /etc/natbridge
                 chmod g-s /etc/natbridge
+                chown root:root /etc/natbridge/rules.conf /etc/natbridge/natbridge.conf
             fi
             if [ -d /var/lib/natbridge ]; then
                 chown root:root /var/lib/natbridge

@@ -145,6 +145,35 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(len(list(paths["BACKUP_DIR"].glob("rules.conf.*"))), 0)
             self.assertEqual(len(list(paths["REJECTED_DIR"].glob("*.rejected"))), 1)
 
+    def test_first_apply_failure_cleans_partial_runtime_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            paths = self._paths(root)
+            paths["CONFIG_PATH"].parent.mkdir(parents=True, exist_ok=True)
+            paths["CONFIG_PATH"].write_text(NEW)
+            self._patch_paths(stack, paths)
+            staged = root / "candidate.nft"
+            staged.write_text("new nft\n")
+            candidate = parse_text(NEW)
+            prepared = Prepared(candidate, ValidationReport(), [], "new nft\n", staged)
+            stack.enter_context(patch("natbridge.transaction.prepare", return_value=prepared))
+            stack.enter_context(patch("natbridge.transaction._restart_auth"))
+            apply_plan = stack.enter_context(patch("natbridge.transaction.apply_plan"))
+            stack.enter_context(patch("natbridge.transaction.apply_nft", side_effect=RuntimeError("nft failed")))
+            stack.enter_context(patch("natbridge.transaction.verify_runtime", return_value=[]))
+            stack.enter_context(patch("natbridge.transaction.remove_managed_table"))
+            stack.enter_context(patch("natbridge.transaction.run"))
+            stack.enter_context(patch("natbridge.transaction.sync_ipv4_forwarding"))
+
+            with self.assertRaisesRegex(ApplyError, "failed runtime state cleaned"):
+                commit(candidate, config_already_written=True)
+
+            self.assertEqual(paths["CONFIG_PATH"].read_text(), NEW)
+            self.assertFalse(paths["ACTIVE_CONFIG_PATH"].exists())
+            self.assertFalse(paths["TRANSACTION_PATH"].exists())
+            self.assertEqual(apply_plan.call_count, 2)
+            self.assertEqual(apply_plan.call_args.args, ([],))
+
     def test_apply_failure_restores_forwarding_ownership_for_last_good(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary)
@@ -193,6 +222,48 @@ class TransactionTests(unittest.TestCase):
             backups = sorted(backup_dir.glob("rules.conf.*"))
             self.assertEqual(len(backups), 5)
             self.assertFalse(any("version 0" in path.read_text() for path in backups))
+
+    def test_auth_verification_waits_for_listener_after_restart(self) -> None:
+        from natbridge.transaction import _verify_auth
+
+        document = parse_text(OLD)
+        addresses = {
+            "1.1.1.1": type(
+                "Address",
+                (),
+                {"interface": "wan0", "address": "1.1.1.1"},
+            )()
+        }
+        attempts = 0
+
+        class Response:
+            status = 401
+
+            @staticmethod
+            def read() -> bytes:
+                return b""
+
+        class Connection:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                nonlocal attempts
+                attempts += 1
+                if attempts < 3:
+                    raise ConnectionRefusedError("listener is still starting")
+
+            def request(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            @staticmethod
+            def getresponse() -> Response:
+                return Response()
+
+            @staticmethod
+            def close() -> None:
+                pass
+
+        with patch("natbridge.transaction.http.client.HTTPConnection", Connection):
+            self.assertEqual(_verify_auth(document, addresses), [])
+        self.assertEqual(attempts, 3)
 
 
 if __name__ == "__main__":

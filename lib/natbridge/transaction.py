@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import http.client
 import json
 from pathlib import Path
+import time
 
 from .io import atomic_write, stage_file
 from .model import expand_rule
@@ -168,19 +169,25 @@ def _verify_auth(document: Document, addresses: dict[str, object]) -> list[str]:
         for rule in expand_rule(configured, addresses):
             if not rule.password:
                 continue
-            connection: http.client.HTTPConnection | None = None
-            try:
-                connection = http.client.HTTPConnection(rule.public_ip, rule.public_port, timeout=2)
-                connection.request("GET", "/")
-                response = connection.getresponse()
-                response.read()
-                if response.status != 401:
-                    errors.append(f"{rule.key_text}: expected auth HTTP 401, got {response.status}")
-            except OSError as error:
-                errors.append(f"{rule.key_text}: auth listener unavailable: {error}")
-            finally:
-                if connection is not None:
-                    connection.close()
+            deadline = time.monotonic() + 5
+            while True:
+                connection: http.client.HTTPConnection | None = None
+                try:
+                    connection = http.client.HTTPConnection(rule.public_ip, rule.public_port, timeout=2)
+                    connection.request("GET", "/")
+                    response = connection.getresponse()
+                    response.read()
+                    if response.status != 401:
+                        errors.append(f"{rule.key_text}: expected auth HTTP 401, got {response.status}")
+                    break
+                except OSError as error:
+                    if time.monotonic() >= deadline:
+                        errors.append(f"{rule.key_text}: auth listener unavailable: {error}")
+                        break
+                    time.sleep(0.05)
+                finally:
+                    if connection is not None:
+                        connection.close()
     return errors
 
 
@@ -256,7 +263,30 @@ def _restore_old(
 ) -> list[str]:
     errors: list[str] = []
     if old_document is None:
-        errors.append("no last-good configuration exists; automatic rollback is unavailable")
+        # A first deployment has no last-good snapshot to restore, but any
+        # resources created before the failure still need to be removed.  Do
+        # not leave an orphaned policy rule, route, nftables table, listener,
+        # or active.conf behind just because there is no rollback target.
+        try:
+            run(["/usr/bin/systemctl", "stop", "natbridge-auth.service"], check=False)
+        except Exception as error:
+            errors.append(f"stop authentication gateway: {error}")
+        try:
+            remove_managed_table()
+        except Exception as error:
+            errors.append(f"clear failed nftables state: {error}")
+        try:
+            apply_plan(
+                [],
+                legacy_plan=failed_plan,
+                owned_routes=failed_owned_routes,
+            )
+        except Exception as error:
+            errors.append(f"clear failed policy routing state: {error}")
+        try:
+            ACTIVE_CONFIG_PATH.unlink(missing_ok=True)
+        except Exception as error:
+            errors.append(f"clear active configuration: {error}")
         try:
             sync_ipv4_forwarding(required=False)
         except Exception as error:
@@ -375,7 +405,11 @@ def commit(
         if rollback_errors:
             detail += "\nrollback errors:\n" + "\n".join(rollback_errors)
         else:
-            detail += "\nprevious last-good state restored"
+            detail += (
+                "\nprevious last-good state restored"
+                if old_document is not None
+                else "\nfailed runtime state cleaned; no last-good configuration existed"
+            )
         raise ApplyError(detail) from error
     finally:
         prepared.nft_path.unlink(missing_ok=True)

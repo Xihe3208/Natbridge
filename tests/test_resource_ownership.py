@@ -10,7 +10,7 @@ from natbridge.cleanup import _clear_conntrack_state
 from natbridge.nft import apply_nft, generate_nft, remove_managed_table
 from natbridge.ownership import OwnershipError
 from natbridge.parser import parse_text
-from natbridge.routing import RouteEntry, build_plan
+from natbridge.routing import RouteEntry, _table_routes, build_plan
 from natbridge.system import InterfaceAddress
 
 
@@ -111,6 +111,15 @@ class MarkAllocationTests(unittest.TestCase):
             plan = build_plan(document, {ADDRESS.address: ADDRESS}, previous_plan=previous)
         randbits.assert_not_called()
         self.assertEqual(plan[0].mark, 0x87654321)
+
+
+class RoutingTableTests(unittest.TestCase):
+    def test_missing_policy_table_is_treated_as_empty_after_reboot(self) -> None:
+        result = subprocess.CompletedProcess(
+            [], 2, stdout="", stderr="Error: ipv4: FIB table does not exist.\n"
+        )
+        with patch("natbridge.routing.run", return_value=result):
+            self.assertEqual(_table_routes(20100), [])
 
 
 if __name__ == "__main__":

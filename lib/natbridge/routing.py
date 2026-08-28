@@ -421,7 +421,17 @@ def _rules() -> list[dict[str, object]]:
 
 
 def _table_routes(table: int) -> list[dict[str, object]]:
-    result = run(["/usr/sbin/ip", "-j", "-4", "route", "show", "table", str(table)])
+    result = run(
+        ["/usr/sbin/ip", "-j", "-4", "route", "show", "table", str(table)],
+        check=False,
+    )
+    if result.returncode:
+        detail = f"{result.stderr}\n{result.stdout}".lower()
+        if "fib table does not exist" in detail or "table does not exist" in detail:
+            return []
+        raise CommandError(
+            result.stderr.strip() or result.stdout.strip() or "cannot inspect policy route table"
+        )
     return _json_list(result.stdout)
 
 
