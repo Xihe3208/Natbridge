@@ -13,15 +13,9 @@ from .ownership import OwnershipError, label_name, load_label_bit, load_owner_id
 from .paths import (
     AUTH_RUNTIME_DIR,
     CONFIG_DIR,
-<<<<<<< HEAD
     OWNER_ID_PATH,
     OWNER_LABEL_BIT_PATH,
     LOCK_HELD_ENV,
-=======
-    LOCK_HELD_ENV,
-    MARK_BASE,
-    MAX_INTERFACES,
->>>>>>> 0b1cff1 (fix: defer uninstall cleanup until dpkg removal)
     RUN_DIR,
     STATE_DIR,
 )
