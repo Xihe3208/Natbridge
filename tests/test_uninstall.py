@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from natbridge.cli import command_uninstall, main
-from natbridge.cleanup import remove_runtime_data
+from natbridge.cleanup import remove_runtime_data, stop_services
 
 
 class UninstallCliTests(unittest.TestCase):
@@ -93,6 +93,27 @@ class RuntimeDataCleanupTests(unittest.TestCase):
             self.assertEqual(owner_id.read_text(), "owner\n")
             self.assertEqual(label_bit.read_text(), "7\n")
             self.assertFalse((state / "active.conf").exists())
+
+    def test_stop_services_disables_reconcile_before_stopping_service(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        with patch("natbridge.cleanup.run", side_effect=fake_run):
+            self.assertEqual(stop_services(), [])
+
+        self.assertEqual(
+            calls,
+            [
+                ["/usr/bin/systemctl", "disable", "natbridge-reconcile.timer"],
+                ["/usr/bin/systemctl", "stop", "natbridge-reconcile.timer"],
+                ["/usr/bin/systemctl", "stop", "natbridge.service"],
+                ["/usr/bin/systemctl", "stop", "natbridge-auth.service"],
+                ["/usr/bin/systemctl", "disable", "natbridge-auth.service"],
+            ],
+        )
 
     def test_keep_configuration_preserves_only_config_and_secret(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

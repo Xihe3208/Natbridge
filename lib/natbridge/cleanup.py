@@ -50,7 +50,19 @@ def _missing_unit(result: object) -> bool:
 def stop_services() -> list[str]:
     """Stop and disable NATBridge units, ignoring already absent units."""
     errors: list[str] = []
-    for unit in SERVICE_UNITS:
+    # Disable the reconcile timer before stopping the service it can trigger.
+    # Otherwise a timer event already queued while cleanup starts can restore
+    # runtime state after the networking cleanup has completed.
+    for unit in ("natbridge-reconcile.timer",):
+        try:
+            result = run(["/usr/bin/systemctl", "disable", unit], check=False)
+        except OSError as error:
+            errors.append(f"disable {unit}: {error}")
+            continue
+        if result.returncode and not _missing_unit(result):
+            errors.append(f"disable {unit}: {result.stderr.strip() or result.stdout.strip()}")
+
+    for unit in ("natbridge-reconcile.timer", "natbridge.service", "natbridge-auth.service"):
         try:
             result = run(["/usr/bin/systemctl", "stop", unit], check=False)
         except OSError as error:
@@ -59,7 +71,7 @@ def stop_services() -> list[str]:
         if result.returncode and not _missing_unit(result):
             errors.append(f"stop {unit}: {result.stderr.strip() or result.stdout.strip()}")
 
-    for unit in ("natbridge-auth.service", "natbridge-reconcile.timer"):
+    for unit in ("natbridge-auth.service",):
         try:
             result = run(["/usr/bin/systemctl", "disable", unit], check=False)
         except OSError as error:
