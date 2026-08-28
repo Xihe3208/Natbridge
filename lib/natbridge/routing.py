@@ -560,6 +560,12 @@ def _normal_route_value(route: dict[str, object], field: str) -> object:
         return "unicast"
     if field == "dst" and value is None:
         return "default"
+    # ``ip route add default dev IFACE`` leaves the scope implicit in the
+    # command, while the kernel reports it as ``scope link``.  Treat those
+    # representations as equal so legacy routes can be migrated safely.
+    if field == "scope" and value is None:
+        if route.get("dst", "default") == "default" and not route.get("gateway"):
+            return "link"
     if field == "flags":
         return tuple(sorted(value or []))
     return value

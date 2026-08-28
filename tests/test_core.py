@@ -457,6 +457,48 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(any(call[1:3] == ["route", "replace"] for call in calls))
         self.assertFalse(any(call[1:3] == ["route", "add"] for call in calls))
 
+    def test_legacy_cleanup_matches_kernel_default_scope(self) -> None:
+        calls: list[list[str]] = []
+        legacy_plan = [RouteEntry("NoFRP0", 0x4E00, 20100, 12000, None)]
+        legacy_default = {
+            "dst": "default",
+            "dev": "NoFRP0",
+            "table": "20100",
+            "scope": "link",
+            "flags": [],
+        }
+        third_party = {
+            "dst": "198.51.100.0/24",
+            "dev": "eth0",
+            "table": "20100",
+            "protocol": "static",
+            "scope": "link",
+            "flags": [],
+        }
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:4] == ["-j", "rule", "show"]:
+                rules = [{"priority": 12000, "fwmark": "0x4e00", "table": "20100"}]
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rules), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "all"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([legacy_default, third_party]), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "main"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch("natbridge.routing.run", side_effect=fake_run):
+            cleanup_owned(legacy_plan=legacy_plan, owned_routes=None)
+
+        self.assertIn(
+            [
+                "/usr/sbin/ip", "route", "del", "default", "dev", "NoFRP0", "scope", "link",
+                "table", "20100",
+            ],
+            calls,
+        )
+        self.assertFalse(any("198.51.100.0/24" in call for call in calls))
+
 
 class AtomicWriteTests(unittest.TestCase):
     def test_atomic_write_replaces_content(self) -> None:
