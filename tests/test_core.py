@@ -366,7 +366,10 @@ class RoutingTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
         with patch("natbridge.routing.run", side_effect=fake_run):
-            cleanup_owned()
+            cleanup_owned(
+                legacy_plan=[RouteEntry("ens19", 0x4E00, 20100, 12000, None)],
+                owned_routes=[routes[0]],
+            )
 
         self.assertFalse(any(call[1:4] == ["route", "flush", "table"] for call in calls))
         self.assertIn(
