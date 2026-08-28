@@ -11,8 +11,9 @@ from natbridge.cleanup import _clear_conntrack_state
 from natbridge.nft import apply_nft, generate_nft, remove_managed_table
 from natbridge.ownership import OwnershipError
 from natbridge.parser import parse_text
-from natbridge.routing import RouteEntry, _table_routes, build_plan
+from natbridge.routing import RouteEntry, _table_routes, build_plan, cleanup_owned
 from natbridge.system import CommandError, InterfaceAddress
+from natbridge.transaction import _write_state
 
 
 OWNER = "0123456789abcdef0123456789abcdef"
@@ -253,6 +254,154 @@ class MarkAllocationTests(unittest.TestCase):
             plan = build_plan(document, {ADDRESS.address: ADDRESS}, previous_plan=previous)
         randbits.assert_not_called()
         self.assertEqual(plan[0].mark, 0x87654321)
+
+    def test_reload_reallocates_mark_when_third_party_uses_exact_mark(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        previous = [RouteEntry("wan0", 0x87654321, 20100, 12000, None)]
+        foreign_rule = {
+            "priority": 22000,
+            "fwmark": "0x87654321",
+            "fwmask": "0xffffffff",
+            "table": "22000",
+            "protocol": "static",
+        }
+
+        def fake_run(argv, **kwargs):
+            if argv[1:4] == ["-j", "rule", "show"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([foreign_rule]), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+        with (
+            patch("natbridge.routing.secrets.randbits", return_value=0x12345678) as randbits,
+            patch("natbridge.routing.run", side_effect=fake_run),
+        ):
+            plan = build_plan(document, {ADDRESS.address: ADDRESS}, previous_plan=previous)
+        randbits.assert_called_once_with(32)
+        self.assertEqual(plan[0].mark, 0x12345678)
+
+    def test_reload_reallocates_mark_when_third_party_mask_covers_mark(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        previous = [RouteEntry("wan0", 0xABCD1234, 20100, 12000, None)]
+        foreign_rule = {
+            "priority": 22000,
+            "fwmark": "0xABCD0000",
+            "fwmask": "0xFFFF0000",
+            "table": "22000",
+            "protocol": "static",
+        }
+
+        def fake_run(argv, **kwargs):
+            if argv[1:4] == ["-j", "rule", "show"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([foreign_rule]), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+        with (
+            patch("natbridge.routing.secrets.randbits", return_value=0x12345678) as randbits,
+            patch("natbridge.routing.run", side_effect=fake_run),
+        ):
+            plan = build_plan(document, {ADDRESS.address: ADDRESS}, previous_plan=previous)
+        randbits.assert_called_once_with(32)
+        self.assertEqual(plan[0].mark, 0x12345678)
+
+    def test_current_natbridge_rule_is_excluded_from_reuse_conflicts(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        previous = [RouteEntry("wan0", 0x87654321, 20100, 12000, None)]
+        own_rule = {
+            "priority": 12000,
+            "fwmark": "0x87654321",
+            "fwmask": "0xffffffff",
+            "table": "20100",
+            "protocol": "201",
+        }
+
+        def fake_run(argv, **kwargs):
+            if argv[1:4] == ["-j", "rule", "show"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([own_rule]), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+        with patch("natbridge.routing.secrets.randbits") as randbits, patch(
+            "natbridge.routing.run", side_effect=fake_run
+        ):
+            plan = build_plan(document, {ADDRESS.address: ADDRESS}, previous_plan=previous)
+        randbits.assert_not_called()
+        self.assertEqual(plan[0].mark, previous[0].mark)
+
+    def test_reallocated_mark_is_written_to_applied_state(self) -> None:
+        document = parse_text(
+            "192.0.2.10:20000 -> 192.0.2.20:80 protocol:tcp pw:n\n"
+        )
+        plan = [RouteEntry("wan0", 0x12345678, 20100, 12000, None)]
+        with tempfile.TemporaryDirectory() as temporary:
+            applied = Path(temporary) / "applied.json"
+            with patch("natbridge.transaction.APPLIED_STATE_PATH", applied):
+                _write_state(document, plan, OWNER, [])
+            payload = json.loads(applied.read_text())
+        self.assertEqual(payload["routing"][0]["mark"], 0x12345678)
+        self.assertEqual(payload["routing"][0]["interface"], "wan0")
+
+    def test_cleanup_preserves_third_party_rule_and_route_with_same_mark(self) -> None:
+        previous = [RouteEntry("wan0", 0x87654321, 20100, 12000, None)]
+        owned_route = {
+            "dst": "default",
+            "dev": "wan0",
+            "table": "20100",
+            "protocol": "201",
+        }
+        third_party_route = {
+            "dst": "default",
+            "dev": "eth0",
+            "table": "20100",
+            "protocol": "static",
+            "gateway": "192.168.1.1",
+        }
+        rules = [
+            {
+                "priority": 12000,
+                "fwmark": "0x87654321",
+                "fwmask": "0xffffffff",
+                "table": "20100",
+                "protocol": "201",
+            },
+            {
+                "priority": 22000,
+                "fwmark": "0x87654321",
+                "fwmask": "0xffffffff",
+                "table": "20100",
+                "protocol": "static",
+            },
+        ]
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:4] == ["-j", "rule", "show"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rules), stderr="")
+            if argv[1:7] == ["-j", "-4", "route", "show", "table", "all"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps([owned_route, third_party_route]), stderr=""
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch("natbridge.routing.run", side_effect=fake_run):
+            cleanup_owned(legacy_plan=previous, owned_routes=[owned_route])
+
+        self.assertIn(
+            [
+                "/usr/sbin/ip", "rule", "del", "pref", "12000", "fwmark",
+                "0x87654321/0xffffffff", "lookup", "20100", "protocol", "201",
+            ],
+            calls,
+        )
+        self.assertFalse(any(call[1:3] == ["rule", "del"] and "22000" in call for call in calls))
+        self.assertFalse(
+            any(call[1:4] == ["route", "del", "default"] and "eth0" in call for call in calls)
+        )
 
 
 class RoutingTableTests(unittest.TestCase):

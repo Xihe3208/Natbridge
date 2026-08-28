@@ -41,10 +41,14 @@ def _number(value: object) -> int | None:
     return None
 
 
-def _policy_mark_constraints() -> list[tuple[int, int]]:
+def _policy_mark_constraints(
+    owned_plan: list[RouteEntry] | None = None,
+) -> list[tuple[int, int]]:
     rules = json.loads(run(["/usr/sbin/ip", "-j", "rule", "show"]).stdout)
     constraints: list[tuple[int, int]] = []
     for rule in rules:
+        if owned_plan and _is_owned_rule(rule, owned_plan):
+            continue
         mark = _number(rule.get("fwmark"))
         if mark is None:
             continue
@@ -88,7 +92,7 @@ def build_plan(
         for entry in (previous_plan or [])
         if entry.mark != 0
     }
-    constraints = _policy_mark_constraints()
+    constraints = _policy_mark_constraints(previous_plan)
     used: set[int] = set()
     plan: list[RouteEntry] = []
     for index, interface in enumerate(interfaces):
@@ -110,6 +114,7 @@ def build_plan(
                     previous_marks[interface]
                     if interface in previous_marks
                     and previous_marks[interface] not in used
+                    and _mark_is_available(previous_marks[interface], constraints)
                     else _allocate_mark(used, constraints)
                 ),
                 table=ROUTE_TABLE_BASE + index,
