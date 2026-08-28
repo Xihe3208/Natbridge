@@ -188,20 +188,20 @@ NATBridge 当前发布目标为 Debian 13 amd64。普通用户优先直接安装
 
 ### 首选：安装 GitHub Release
 
-打开 [v0.1.4 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.4)，下载附件 `natbridge_0.1.4_amd64.deb`，然后在下载目录执行：
+打开 [v0.1.5 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.5)，下载附件 `natbridge_0.1.5_amd64.deb`，然后在下载目录执行：
 
 ```bash
-sha256sum natbridge_0.1.4_amd64.deb
+sha256sum natbridge_0.1.5_amd64.deb
 # 应为：待发布包构建后以 `dist/SHA256SUMS` 为准
-sudo apt install ./natbridge_0.1.4_amd64.deb
+sudo apt install ./natbridge_0.1.5_amd64.deb
 ```
 
 也可以直接下载 Release 附件：
 
 ```bash
-curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.4/natbridge_0.1.4_amd64.deb
-sha256sum natbridge_0.1.4_amd64.deb
-sudo apt install ./natbridge_0.1.4_amd64.deb
+curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.5/natbridge_0.1.5_amd64.deb
+sha256sum natbridge_0.1.5_amd64.deb
+sudo apt install ./natbridge_0.1.5_amd64.deb
 ```
 
 安装后可直接使用：
@@ -241,7 +241,7 @@ sudo apt install --no-install-recommends debhelper-compat dpkg-dev git iproute2 
 sudo git clone git@github.com:Xihe3208/natbridge.git /opt/natbridge
 cd /opt/natbridge
 ./build-deb.sh
-sudo apt install ./dist/natbridge_0.1.4_amd64.deb
+sudo apt install ./dist/natbridge_0.1.5_amd64.deb
 ```
 
 如果仓库已经 clone 到 `/opt/natbridge`，从 `cd /opt/natbridge` 开始即可。构建脚本会校验 `VERSION` 与 Debian changelog 一致，并生成 `dist/SHA256SUMS`。
@@ -249,7 +249,7 @@ sudo apt install ./dist/natbridge_0.1.4_amd64.deb
 后续版本使用对应的包文件升级，例如：
 
 ```bash
-sudo apt install ./dist/natbridge_0.1.4_amd64.deb
+sudo apt install ./dist/natbridge_0.1.5_amd64.deb
 ```
 
 首次安装会创建空的 `/etc/natbridge/rules.conf`、安全默认的 `/etc/natbridge/natbridge.conf`，以及 `/var/lib/natbridge/` 下的认证、生成文件、备份和 rejected 目录。不会预置真实 NAT 规则；认证 secret 在缺失时生成并保持 `0600` 权限。`natbridge-auth.service` 和 `natbridge-reconcile.timer` 默认启用，`natbridge.service` 是按需执行的 oneshot 恢复单元。
