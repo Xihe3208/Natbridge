@@ -101,6 +101,26 @@ class DebianPermissionModelTests(unittest.TestCase):
         )
         self.assertIn("chown root:root /var/lib/natbridge", postrm)
 
+    def test_remove_barrier_spans_prerm_and_postrm(self) -> None:
+        prerm = (ROOT / "debian" / "prerm").read_text(encoding="utf-8")
+        postrm = (ROOT / "debian" / "postrm").read_text(encoding="utf-8")
+        marker = "/run/lock/natbridge.remove-in-progress"
+        self.assertIn(f"removal_marker={marker}", prerm)
+        self.assertIn(f"install -m 0600 /dev/null \"$removal_marker\"", prerm)
+        self.assertIn("NATBRIDGE_LOCK_HELD=1", prerm)
+        self.assertIn(f"removal_marker={marker}", postrm)
+        self.assertIn(f"rm -f -- \"$removal_marker\"", postrm)
+        self.assertIn("deconfigure)", prerm)
+        self.assertIn("let cleanup.py acquire the ordinary global lock", prerm)
+        self.assertLess(
+            prerm.index('install -m 0600 /dev/null "$removal_marker"'),
+            prerm.index("python3 -m natbridge.cleanup"),
+        )
+        self.assertLess(
+            postrm.index("#DEBHELPER#"),
+            postrm.rindex('rm -f -- "$removal_marker"'),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

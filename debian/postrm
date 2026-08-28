@@ -21,6 +21,13 @@ fi
 
 case "$1" in
     remove|purge)
+        removal_marker=/run/lock/natbridge.remove-in-progress
+        # purge can be called for a config-files-only package without a new
+        # prerm.  Establish the same barrier before touching any remaining
+        # package data; normal remove already created it in prerm.
+        rm -f -- "$removal_marker"
+        install -m 0600 /dev/null "$removal_marker"
+
         if [ -f /var/lib/natbridge/owner-id ] && [ -f /etc/xtables/connlabel.conf ]; then
             owner_name=nb$(tr -d ' \n' < /var/lib/natbridge/owner-id | cut -c1-16)
             sed -i "\\|^[[:space:]]*[0-9][0-9]*[[:space:]]*$owner_name[[:space:]]*$|d" \
@@ -95,5 +102,12 @@ case "$1" in
 esac
 
 #DEBHELPER#
+
+# Keep the marker until all postrm work and generated helper snippets have
+# completed.  A failed/interrupted postrm intentionally leaves it for a retry;
+# /run is volatile and the reload guard also recognizes stale markers.
+if [ "${removal_marker:-}" != "" ]; then
+    rm -f -- "$removal_marker"
+fi
 
 exit 0

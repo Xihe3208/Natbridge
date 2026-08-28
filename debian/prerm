@@ -2,10 +2,38 @@
 set -e
 
 case "$1" in
-    remove|deconfigure)
+    remove)
+        removal_marker=/run/lock/natbridge.remove-in-progress
+        if [ "${NATBRIDGE_LOCK_HELD:-0}" != 1 ]; then
+            if [ ! -d /run/lock ]; then
+                install -d -m 0755 /run/lock
+            fi
+            lock_umask=$(umask)
+            umask 077
+            exec 9>>/run/lock/natbridge.lock
+            umask "$lock_umask"
+            chmod 0600 /run/lock/natbridge.lock
+            /usr/bin/flock -x -w 15 9
+        fi
+
+        # prerm and postrm are separate processes.  The marker extends the
+        # global exclusion interval after this script exits, until postrm has
+        # completed package-file and service-account cleanup.
+        rm -f -- "$removal_marker"
+        install -m 0600 /dev/null "$removal_marker"
+
         # dpkg has accepted the removal before prerm is entered. Only remove
         # runtime state here; persistent data belongs in postrm, after the
         # package files have been removed.
+        if [ -f /opt/natbridge/lib/natbridge/cleanup.py ]; then
+            NATBRIDGE_LOCK_HELD=1 PYTHONPATH=/opt/natbridge/lib \
+                /usr/bin/python3 -m natbridge.cleanup --runtime-only
+        fi
+        ;;
+    deconfigure)
+        # Deconfiguration leaves the package installed and has no matching
+        # remove/postrm lifecycle. Preserve the historical runtime-only
+        # cleanup and let cleanup.py acquire the ordinary global lock.
         if [ -f /opt/natbridge/lib/natbridge/cleanup.py ]; then
             PYTHONPATH=/opt/natbridge/lib /usr/bin/python3 -m natbridge.cleanup --runtime-only
         fi

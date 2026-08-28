@@ -170,4 +170,8 @@ esac
 
 #DEBHELPER#
 
+# A successful configure is also the recovery point for a marker left by an
+# interrupted remove followed by reinstall/configure.
+rm -f -- /run/lock/natbridge.remove-in-progress
+
 exit 0

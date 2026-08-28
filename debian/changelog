@@ -1,5 +1,7 @@
 natbridge (0.1.5) unstable; urgency=medium
 
+  * Serialize direct package removal and reload through the complete dpkg
+    maintainer-script lifecycle.
   * Integrate resource ownership, safe policy routing and forwarding lifecycle fixes.
   * Harden package removal ordering and global transaction locking.
   * Harden the authenticated gateway and separate connect/read timeouts.

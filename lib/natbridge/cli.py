@@ -9,6 +9,7 @@ import sys
 
 from .io import locked
 from .cleanup import CleanupError
+from .lifecycle import LifecycleError, ensure_reload_allowed
 from .model import ALL_INTERFACES, Rule, expand_rule
 from .parser import ConfigError, Document, parse_file, parse_text
 from .paths import (
@@ -596,6 +597,7 @@ def command_status(_: argparse.Namespace) -> int:
 
 def command_reload(_: argparse.Namespace) -> int:
     with locked(exclusive=True):
+        ensure_reload_allowed()
         try:
             document = parse_file(CONFIG_PATH)
         except ConfigError as error:
@@ -614,6 +616,7 @@ def command_reload(_: argparse.Namespace) -> int:
 
 def command_reconcile(_: argparse.Namespace) -> int:
     with locked(exclusive=True):
+        ensure_reload_allowed()
         digest = reconcile_last_good()
     print(f"Restored last-good runtime: {digest[:12]}")
     return 0
@@ -726,6 +729,15 @@ def main(argv: list[str] | None = None) -> int:
             return command_reconcile(argparse.Namespace())
         args = build_parser().parse_args(effective_argv)
         return int(args.func(args))
-    except (ApplyError, CleanupError, CommandError, ConfigError, TimeoutError, ValueError, OSError) as error:
+    except (
+        ApplyError,
+        CleanupError,
+        CommandError,
+        ConfigError,
+        LifecycleError,
+        TimeoutError,
+        ValueError,
+        OSError,
+    ) as error:
         print(f"nat: {error}", file=sys.stderr)
         return 1

@@ -20,6 +20,11 @@ AUTH_RUNTIME_DIR = Path("/run/natbridge-auth")
 # Keep the coordination lock outside RUN_DIR: uninstall removes RUN_DIR while
 # nat uninstall holds the lock across dpkg --remove and its maintainer scripts.
 LOCK_PATH = Path("/run/lock/natbridge.lock")
+# The maintainer scripts keep this marker from prerm entry until postrm has
+# finished.  It is deliberately outside both package-owned state directories:
+# prerm must leave it behind after its process exits, and postrm must be able
+# to remove it after the package files have gone.
+REMOVAL_MARKER_PATH = Path("/run/lock/natbridge.remove-in-progress")
 LOCK_HELD_ENV = "NATBRIDGE_LOCK_HELD"
 IPV4_FORWARDING_CONFIG_PATH = Path("/etc/sysctl.d/99-natbridge-ip-forward.conf")
 IPV4_FORWARDING_STATE_PATH = STATE_DIR / "ip-forwarding.json"
