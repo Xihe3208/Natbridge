@@ -68,6 +68,10 @@ class DebianPermissionModelTests(unittest.TestCase):
         self.assertIn('chmod 0600 "$secret"', postinst)
         self.assertIn("adduser --system", postinst)
 
+    def test_postinst_initializes_empty_conntrack_label_map(self) -> None:
+        postinst = (ROOT / "debian" / "postinst").read_text(encoding="utf-8")
+        self.assertIn('install -m 0644 /dev/null "$label_map"', postinst)
+
     def test_postrm_removes_package_created_service_account(self) -> None:
         postrm = (ROOT / "debian" / "postrm").read_text(encoding="utf-8")
         self.assertIn(".auth-user-created", postrm)

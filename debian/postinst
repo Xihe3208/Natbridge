@@ -68,6 +68,9 @@ case "$1" in
         # identity.
         label_map=/etc/xtables/connlabel.conf
         install -d -m 0755 /etc/xtables
+        if [ ! -e "$label_map" ]; then
+            install -m 0644 /dev/null "$label_map"
+        fi
         label_name=nb$(tr -d ' \n' < "$owner_id" | cut -c1-16)
         label_bit_file=/var/lib/natbridge/owner-label-bit
         label_bit=
