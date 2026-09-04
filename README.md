@@ -243,7 +243,6 @@ cd /opt/natbridge
 ./build-deb.sh
 sudo apt install ./dist/natbridge_0.1.5_amd64.deb
 ```
-
 如果仓库已经 clone 到 `/opt/natbridge`，从 `cd /opt/natbridge` 开始即可。构建脚本会校验 `VERSION` 与 Debian changelog 一致，并生成 `dist/SHA256SUMS`。
 
 后续版本使用对应的包文件升级，例如：
