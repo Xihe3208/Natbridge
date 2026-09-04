@@ -24,7 +24,7 @@ NATBridge 是配置驱动的 IPv4 端口转发管理器。正式命令为 `nat`�
 /run/natbridge/                    # 事务候选临时文件
 /run/lock/natbridge.lock           # 所有写操作及卸载流程共享的锁
 /usr/bin/nat                      # 指向 /opt/natbridge/app/nat（Debian 包）
-/lib/systemd/system/natbridge*    # Debian 包安装的 systemd unit
+/usr/lib/systemd/system/natbridge* # Debian 包安装的 systemd unit
 ```
 
 程序升级或替换 `/opt/natbridge` 不得删除 `/etc/natbridge` 与 `/var/lib/natbridge`。
@@ -152,7 +152,7 @@ NATBridge 会运行时确保 `net.ipv4.ip_forward=1`，并按需创建
 ## systemd
 
 - `natbridge.service`：恢复最后一次成功部署的运行态。
-- `natbridge-reconcile.timer`：周期检查并恢复 active/last-good。
+- `natbridge-reconcile.timer`：周期检查并恢复 active/last-good 运行态。
 - `natbridge-auth.service`：HTTP 认证和代理执行组件。
 
 认证服务保留 `NoNewPrivileges=true`、`PrivateTmp=true`、`ProtectHome=true` 和
@@ -188,11 +188,11 @@ NATBridge 当前发布目标为 Debian 13 amd64。普通用户优先直接安装
 
 ### 首选：安装 GitHub Release
 
-打开 [v0.1.5 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.5)，下载附件 `natbridge_0.1.5_amd64.deb`，然后在下载目录执行：
+打开 [v0.1.5 Release](https://github.com/Xihe3208/Natbridge/releases/tag/v0.1.5)，下载附件 `natbridge_0.1.5_amd64.deb` 和 `SHA256SUMS`，然后在下载目录执行：
 
 ```bash
-sha256sum natbridge_0.1.5_amd64.deb
-# 应为：待发布包构建后以 `dist/SHA256SUMS` 为准
+sha256sum -c SHA256SUMS
+# 应显示：natbridge_0.1.5_amd64.deb: OK
 sudo apt install ./natbridge_0.1.5_amd64.deb
 ```
 
@@ -200,7 +200,8 @@ sudo apt install ./natbridge_0.1.5_amd64.deb
 
 ```bash
 curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.5/natbridge_0.1.5_amd64.deb
-sha256sum natbridge_0.1.5_amd64.deb
+curl -fLO https://github.com/Xihe3208/Natbridge/releases/download/v0.1.5/SHA256SUMS
+sha256sum -c SHA256SUMS
 sudo apt install ./natbridge_0.1.5_amd64.deb
 ```
 
@@ -239,6 +240,7 @@ active/last-good、生成的 nftables、备份、rejected 或 applied runtime st
 sudo apt update
 sudo apt install --no-install-recommends debhelper-compat dpkg-dev git iproute2 nftables procps python3 systemd
 sudo git clone git@github.com:Xihe3208/natbridge.git /opt/natbridge
+sudo chown -R "$(id -un)":"$(id -gn)" /opt/natbridge
 cd /opt/natbridge
 ./build-deb.sh
 sudo apt install ./dist/natbridge_0.1.5_amd64.deb

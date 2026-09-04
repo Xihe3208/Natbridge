@@ -36,5 +36,8 @@ if [ ! -f "$built_deb" ]; then
     exit 1
 fi
 cp -- "$built_deb" "$dist_dir/natbridge_${version}_${arch}.deb"
-sha256sum "$dist_dir/natbridge_${version}_${arch}.deb" > "$dist_dir/SHA256SUMS"
+(
+    cd -- "$dist_dir"
+    sha256sum "natbridge_${version}_${arch}.deb"
+) > "$dist_dir/SHA256SUMS"
 echo "Built $dist_dir/natbridge_${version}_${arch}.deb"
